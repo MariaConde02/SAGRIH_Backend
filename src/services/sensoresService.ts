@@ -12,32 +12,52 @@ export async function obtenerNivelTanque() {
   const alertaBaja = flat.TANQUE_ALERTA_BAJA || 20;
   const alertaCritica = flat.TANQUE_ALERTA_CRITICA || 10;
 
+  // Ventana de vigencia de 5 minutos para telemetría física en vivo (Verdad Absoluta)
+  const ventanaVigente = new Date(Date.now() - 5 * 60 * 1000);
+
   const sensorResult = await prisma.tt_lectu.findMany({
     where: {
       tt_dispo: {
         tm_tipod: { tipod_nm: 'Sensor Nivel Tanque' }
-      }
+      },
+      lectu_fh: { gte: ventanaVigente }
     },
     orderBy: { lectu_fh: 'desc' },
     take: 1
   });
 
-  let nivel;
-  let fecha;
+  let nivel: number;
+  let nivelFisico: number | null = null;
+  let esEstimado: boolean = false;
+  let fuente: 'sensor_ultrasonico' | 'estimado_rihri';
+  let sensorConectado: boolean = false;
+  let fecha: string | null = null;
 
-  if (sensorResult.length > 0) {
-    nivel = Number(sensorResult[0].lectu_vl);
-    fecha = sensorResult[0].lectu_fh;
+  if (sensorResult.length > 0 && sensorResult[0].lectu_fh >= ventanaVigente) {
+    nivelFisico = Number(sensorResult[0].lectu_vl);
+    nivel = nivelFisico;
+    esEstimado = false;
+    fuente = 'sensor_ultrasonico';
+    sensorConectado = true;
+    fecha = sensorResult[0].lectu_fh.toISOString();
   } else {
+    // Sin telemetría física en los últimos 5 minutos:
+    // Estimación matemática a partir del consumo acumulado en TH_RIHRI (últimos 7 días)
     const consumoResult = await prisma.$queryRaw<any[]>`
       SELECT COALESCE(SUM(RIHRI_VL), 0) as total
       FROM TH_RIHRI WHERE RIHRI_FI >= NOW() - INTERVAL '7 days'
     `;
-    nivel = Math.max(0, capacidad - parseFloat(consumoResult[0].total));
-    fecha = new Date().toISOString();
+    const consumoTotal = parseFloat(consumoResult[0]?.total || '0');
+    nivel = Math.max(0, capacidad - consumoTotal);
+    nivelFisico = null;
+    esEstimado = true;
+    fuente = 'estimado_rihri';
+    sensorConectado = false;
+    fecha = null;
   }
 
   const porcentaje = Math.round((nivel / capacidad) * 100);
+  const porcentajeFisico = nivelFisico != null ? Math.round((nivelFisico / capacidad) * 100) : null;
 
   const consumo24h = await prisma.$queryRaw<any[]>`
     SELECT COALESCE(SUM(RIHRI_VL), 0) as total
@@ -46,11 +66,16 @@ export async function obtenerNivelTanque() {
 
   return {
     nivel: Math.round(nivel * 100) / 100,
+    nivelFisico: nivelFisico != null ? Math.round(nivelFisico * 100) / 100 : null,
+    esEstimado,
+    fuente,
+    sensorConectado,
     capacidad,
     porcentaje,
+    porcentajeFisico,
     alertaBaja,
     alertaCritica,
-    consumo24h: parseFloat(consumo24h[0].total),
+    consumo24h: parseFloat(consumo24h[0]?.total || '0'),
     fecha,
   };
 }

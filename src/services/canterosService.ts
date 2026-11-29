@@ -6,6 +6,9 @@ export class CanterosService {
     // Sincronizar automáticamente el estado de válvulas cuyos riegos ya concluyeron
     await RiegoService.sincronizarValvulasVencidas();
 
+    // Ventana de vigencia de 5 minutos para telemetría física en vivo (Verdad Absoluta)
+    const ventanaVigente = new Date(Date.now() - 5 * 60 * 1000);
+
     const canteros = await prisma.tm_cante.findMany({
       where: { deletedAt: null },
       include: {
@@ -13,7 +16,11 @@ export class CanterosService {
         tt_dispo: {
           include: {
             tm_tipod: true,
-            tt_lectu: { orderBy: { lectu_fh: 'desc' }, take: 1 }
+            tt_lectu: {
+              where: { lectu_fh: { gte: ventanaVigente } },
+              orderBy: { lectu_fh: 'desc' },
+              take: 1
+            }
           }
         },
         th_rihri: {
@@ -61,12 +68,15 @@ export class CanterosService {
         const sensoresHum = r.tt_dispo.filter((d: any) => d.tm_tipod?.tipod_nm?.toLowerCase().includes('humedad'));
         let sum = 0, count = 0;
         for (const s of sensoresHum) {
-          const valStr = s.tt_lectu?.[0]?.lectu_vl;
-          if (valStr != null) {
-            const val = Number(valStr);
-            if (!isNaN(val) && val > 0 && val <= 100) {
-              sum += val;
-              count++;
+          const l = s.tt_lectu?.[0];
+          if (l && l.lectu_fh && new Date(l.lectu_fh) >= ventanaVigente) {
+            const valStr = l.lectu_vl;
+            if (valStr != null) {
+              const val = Number(valStr);
+              if (!isNaN(val) && val >= 0 && val <= 100) {
+                sum += val;
+                count++;
+              }
             }
           }
         }
@@ -74,10 +84,11 @@ export class CanterosService {
       })(),
       lastUpdate: (() => {
         const sensoresHum = r.tt_dispo.filter((d: any) => d.tm_tipod?.tipod_nm?.toLowerCase().includes('humedad'));
-        let latest = null;
+        let latest: Date | null = null;
         for (const s of sensoresHum) {
-          const dt = s.tt_lectu?.[0]?.lectu_fh;
-          if (dt) {
+          const l = s.tt_lectu?.[0];
+          if (l && l.lectu_fh && new Date(l.lectu_fh) >= ventanaVigente) {
+            const dt = new Date(l.lectu_fh);
             if (!latest || dt > latest) latest = dt;
           }
         }
@@ -207,6 +218,9 @@ export class CanterosService {
   }
 
   static async getCanteroDashboard(canteroId: string) {
+    // Ventana de vigencia de 5 minutos para telemetría física en vivo (Verdad Absoluta)
+    const ventanaVigente = new Date(Date.now() - 5 * 60 * 1000);
+
     const cantero = await prisma.tm_cante.findFirst({
       where: { cante_id: canteroId, deletedAt: null },
       include: {
@@ -214,7 +228,11 @@ export class CanterosService {
         tt_dispo: {
           include: {
             tm_tipod: true,
-            tt_lectu: { orderBy: { lectu_fh: 'desc' }, take: 1 },
+            tt_lectu: {
+              where: { lectu_fh: { gte: ventanaVigente } },
+              orderBy: { lectu_fh: 'desc' },
+              take: 1
+            },
           },
         },
       },
@@ -257,31 +275,24 @@ export class CanterosService {
           : 75)
       : null;
 
-    // Calcular humedad actual únicamente si existen sensores
+    // Calcular humedad actual únicamente si existen sensores con lectura en los últimos 5 minutos (Verdad Absoluta)
     let humedadActual: number | null = null;
     if (tieneSensores) {
       let sum = 0, count = 0;
       for (const s of sensoresHum) {
-        const valStr = s.tt_lectu?.[0]?.lectu_vl;
-        if (valStr != null) {
-          const val = Number(valStr);
-          if (!isNaN(val) && val >= 0 && val <= 100) {
-            sum += val;
-            count++;
+        const l = s.tt_lectu?.[0];
+        if (l && l.lectu_fh && new Date(l.lectu_fh) >= ventanaVigente) {
+          const valStr = l.lectu_vl;
+          if (valStr != null) {
+            const val = Number(valStr);
+            if (!isNaN(val) && val >= 0 && val <= 100) {
+              sum += val;
+              count++;
+            }
           }
         }
       }
       humedadActual = count > 0 ? Math.round((sum / count) * 10) / 10 : null;
-
-      if (humedadActual === null) {
-        const ultimoSuelo = await prisma.th_suelo.findFirst({
-          where: { cante_id: canteroId },
-          orderBy: { suelo_fe: 'desc' },
-        });
-        if (ultimoSuelo?.suelo_hu != null) {
-          humedadActual = Math.round(Number(ultimoSuelo.suelo_hu) * 10) / 10;
-        }
-      }
     }
 
     // 2. Rango de tiempo para eventos de hoy

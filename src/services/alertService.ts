@@ -107,6 +107,7 @@ export async function evaluarAlertas(): Promise<ResumenAlertas> {
                COALESCE(c.CANTE_MA, cu.CULTI_MA) AS UMBRAL_MAX
           FROM TT_LECTU x
          WHERE x.DISPO_ID = d.DISPO_ID
+           AND x.LECTU_FH >= NOW() - INTERVAL '5 minutes'
          ORDER BY x.LECTU_FH DESC
          LIMIT 1
       ) l ON true
@@ -183,6 +184,7 @@ export async function evaluarAlertas(): Promise<ResumenAlertas> {
           JOIN TM_UNIDM u ON u.UNIDM_ID = x.UNIDM_ID
          WHERE x.DISPO_ID = d.DISPO_ID
            AND u.UNIDM_AB = '°C'
+           AND x.LECTU_FH >= NOW() - INTERVAL '5 minutes'
          ORDER BY x.LECTU_FH DESC
          LIMIT 1
       ) l ON true
