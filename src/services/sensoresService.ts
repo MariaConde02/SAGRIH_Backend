@@ -56,9 +56,9 @@ export async function obtenerNivelTanque() {
 }
 
 export async function obtenerAmbiente() {
-  // Prisma doesn't support DISTINCT ON, but we can group or just fetch the latest for each unit.
-  // There are only 2 units (°C and %), so we can just do 2 queries or a quick native query.
-  // Using $queryRaw is the safest to replicate EXACT behaviour of DISTINCT ON.
+  // Ventana de vigencia de 5 minutos: si no hay lecturas en este lapso, el sensor se considera desconectado / sin datos
+  const ventanaVigente = new Date(Date.now() - 5 * 60 * 1000);
+
   const result = await prisma.$queryRaw<any[]>`
     SELECT DISTINCT ON (l.UNIDM_ID)
       l.LECTU_VL, l.LECTU_FH, u.UNIDM_AB, u.UNIDM_NM
@@ -66,7 +66,8 @@ export async function obtenerAmbiente() {
      JOIN TT_DISPO d ON d.DISPO_ID = l.DISPO_ID
      JOIN TM_TIPOD t ON t.TIPOD_ID = d.TIPOD_ID
      JOIN TM_UNIDM u ON u.UNIDM_ID = l.UNIDM_ID
-     WHERE t.TIPOD_NM = 'Sensor Ambiente'
+     WHERE (t.TIPOD_ID = 3 OR LOWER(t.TIPOD_NM) LIKE '%ambiente%' OR LOWER(d.DISPO_TG) LIKE '%ambiente%')
+       AND l.LECTU_FH >= ${ventanaVigente}
      ORDER BY l.UNIDM_ID, l.LECTU_FH DESC
   `;
 
@@ -74,15 +75,17 @@ export async function obtenerAmbiente() {
   const humedad = { valor: null as number | null, unidad: '%', fecha: null as Date | null };
 
   for (const r of result) {
-    if (r.unidm_ab === '°C') {
+    const ab = String(r.unidm_ab || '').trim();
+    if (ab === '°C' || ab === 'C') {
       temperatura.valor = parseFloat(r.lectu_vl);
       temperatura.fecha = r.lectu_fh;
-    } else if (r.unidm_ab === '%') {
+    } else if (ab === '%') {
       humedad.valor = parseFloat(r.lectu_vl);
       humedad.fecha = r.lectu_fh;
     }
   }
 
+  // Verdad absoluta desde TT_LECTU: sin inventar valores ficticios ni respaldo en TH_CLIMA
   return { temperatura, humedad };
 }
 

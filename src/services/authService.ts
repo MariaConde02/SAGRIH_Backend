@@ -11,10 +11,17 @@ export async function loginUser(email: string, password: string) {
     throw err;
   }
   
+  const cleanEmail = email.trim();
+
   // Se busca por email sin filtrar estado para poder distinguir
   // "credenciales inválidas" de "usuario suspendido" (soft delete USUAR_ES).
   const user = await prisma.tm_usuar.findFirst({
-    where: { usuar_em: email },
+    where: {
+      usuar_em: {
+        equals: cleanEmail,
+        mode: 'insensitive'
+      }
+    },
     include: { tm_roles: true }
   });
 
