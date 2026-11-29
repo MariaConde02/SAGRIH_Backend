@@ -1,9 +1,8 @@
 import cron from 'node-cron';
 import { prisma } from '../db/prismaClient.js';
 import { evaluarAlertas } from './alertService.js';
-import { notificarCriticos } from './telegramService.js';
+import { notificarCriticos, enviarMensajeTelegram } from './telegramService.js';
 import { enviarCorreoHTML, generarPlantillaCierreDiario } from './email.service.js';
-import { enviarMensajeTelegram } from './telegram.service.js';
 import { RiegoService } from './riegoService.js';
 
 /**

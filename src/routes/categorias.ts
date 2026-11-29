@@ -1,7 +1,9 @@
 import { Router } from 'express';
 import { prisma } from '../db/prismaClient.js';
+import { authMiddleware } from '../middleware/auth.js';
 
 const router = Router();
+router.use(authMiddleware);
 
 router.get('/', async (_req, res) => {
   try {
