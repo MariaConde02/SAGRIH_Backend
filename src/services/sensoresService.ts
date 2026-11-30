@@ -114,23 +114,68 @@ export async function obtenerAmbiente() {
   return { temperatura, humedad };
 }
 
+function getSanitizedDbInfo(): string {
+  try {
+    const urlStr = process.env.DATABASE_URL;
+    if (!urlStr) return 'DATABASE_URL_NO_CONFIGURADA';
+    const u = new URL(urlStr);
+    return `${u.host}${u.pathname}`;
+  } catch {
+    return 'FORMATO_DATABASE_URL_DESCONOCIDO';
+  }
+}
+
 export async function insertarLecturas(lecturas: any[]) {
-  if (!lecturas || lecturas.length === 0) return { insertadas: 0 };
+  if (!lecturas || !Array.isArray(lecturas) || lecturas.length === 0) {
+    return { insertadas: 0, dbHost: getSanitizedDbInfo() };
+  }
 
-  const validLecturas = lecturas.filter(l => l.dispo_id && l.lectu_vl !== undefined && l.unidm_id);
+  // Filtrar y validar lecturas con campos obligatorios y formatos numéricos correctos
+  const validLecturas = lecturas.filter(l => (
+    l &&
+    typeof l.dispo_id === 'string' &&
+    l.dispo_id.trim().length > 0 &&
+    l.lectu_vl !== undefined &&
+    l.lectu_vl !== null &&
+    !isNaN(Number(l.lectu_vl)) &&
+    l.unidm_id !== undefined &&
+    l.unidm_id !== null &&
+    !isNaN(Number(l.unidm_id))
+  ));
   
-  if (validLecturas.length === 0) return { insertadas: 0 };
+  if (validLecturas.length === 0) {
+    return { insertadas: 0, dbHost: getSanitizedDbInfo() };
+  }
 
-  const result = await prisma.tt_lectu.createMany({
-    data: validLecturas.map(l => ({
-      dispo_id: l.dispo_id,
-      lectu_vl: l.lectu_vl,
-      unidm_id: l.unidm_id
-    })),
-    skipDuplicates: true
-  });
+  try {
+    const timestampActual = new Date();
+    const result = await prisma.tt_lectu.createMany({
+      data: validLecturas.map(l => ({
+        dispo_id: String(l.dispo_id).trim(),
+        lectu_vl: Number(l.lectu_vl),
+        unidm_id: Number(l.unidm_id),
+        lectu_fh: l.lectu_fh ? new Date(l.lectu_fh) : timestampActual
+      })),
+      skipDuplicates: true
+    });
 
-  return { insertadas: result.count };
+    const dbInfo = getSanitizedDbInfo();
+    console.log(`[Telemetría][TT_LECTU] Persistidas ${result.count} lecturas exitosamente en ${dbInfo} a las ${timestampActual.toISOString()}`);
+
+    return {
+      insertadas: result.count,
+      timestamp: timestampActual.toISOString(),
+      dbHost: dbInfo
+    };
+  } catch (error: any) {
+    console.error('❌ [sensoresService.insertarLecturas] Error al ejecutar prisma.tt_lectu.createMany:');
+    console.error(' - Código Prisma:', error?.code || 'N/A');
+    console.error(' - Mensaje:', error?.message);
+    if (error?.meta) {
+      console.error(' - Metadatos Prisma:', JSON.stringify(error.meta));
+    }
+    throw error;
+  }
 }
 
 export async function obtenerRed() {
