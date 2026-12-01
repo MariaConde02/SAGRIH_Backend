@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { prisma } from '../db/prismaClient.js';
-import { authMiddleware, checkRole, verificarPermiso } from '../middleware/auth.js';
+import { authMiddleware, checkRole } from '../middleware/auth.js';
 
 const router = Router();
 router.use(authMiddleware);
@@ -93,10 +93,10 @@ const actualizarParametrosHandler = async (req: any, res: any) => {
   }
 };
 
-router.put('/', checkRole(['Administrador', 'Supervisor']), verificarPermiso('parametros.configurar'), actualizarParametrosHandler);
-router.patch('/', checkRole(['Administrador', 'Supervisor']), verificarPermiso('parametros.configurar'), actualizarParametrosHandler);
+router.put('/', checkRole(['Administrador', 'Ingeniero', 'Supervisor']), actualizarParametrosHandler);
+router.patch('/', checkRole(['Administrador', 'Ingeniero', 'Supervisor']), actualizarParametrosHandler);
 
-router.post('/reset', checkRole(['Administrador']), async (req: any, res) => {
+router.post('/reset', checkRole(['Administrador', 'Ingeniero']), async (req: any, res) => {
   try {
     const userId = req.user?.id ?? null;
     const ahora = new Date();

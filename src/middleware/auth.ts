@@ -126,6 +126,16 @@ export function verificarSesion(req: any, res: any, next: any) {
     });
 }
 
+function normalizarRol(rol: unknown): string {
+  return String(rol || '').trim().toLowerCase();
+}
+
+function rolEstaPermitido(rolUsuario: unknown, rolesPermitidos: string[]): boolean {
+  const normUsuario = normalizarRol(rolUsuario);
+  if (!normUsuario) return false;
+  return rolesPermitidos.some((r) => normalizarRol(r) === normUsuario);
+}
+
 /**
  * verificarRol — valida que el rol actual del usuario (desde TM_ROLES) esté
  * en la lista de roles permitidos. Reutiliza req.user si verificarSesion ya
@@ -138,7 +148,7 @@ export function verificarRol(rolesPermitidos: string[]) {
       // Sin sesión previa: verificar token + usuario + rol en una sola pasada
       return verificarSesion(req, res, () => {
         const u = req.user;
-        if (!rolesPermitidos.includes(u?.rolNombre)) {
+        if (!rolEstaPermitido(u?.rolNombre, rolesPermitidos)) {
           return res.status(403).json({
             error: `Acceso denegado. Rol insuficiente (${u?.rolNombre}). Se requiere: ${rolesPermitidos.join(' o ')}.`,
           });
@@ -146,7 +156,7 @@ export function verificarRol(rolesPermitidos: string[]) {
         next();
       });
     }
-    if (!rolesPermitidos.includes(user.rolNombre)) {
+    if (!rolEstaPermitido(user.rolNombre, rolesPermitidos)) {
       return res.status(403).json({
         error: `Acceso denegado. Rol insuficiente (${user.rolNombre}). Se requiere: ${rolesPermitidos.join(' o ')}.`,
       });
@@ -163,7 +173,7 @@ export function verificarPermiso(permisoNm: string) {
   return async (req: any, res: any, next: any) => {
     const user = req.user;
     if (!user) return res.status(401).json({ error: 'Autenticación requerida' });
-    if (user.rolNombre === 'Administrador' || user.id === 0) {
+    if (normalizarRol(user.rolNombre) === 'administrador' || user.id === 0) {
       return next();
     }
     try {
