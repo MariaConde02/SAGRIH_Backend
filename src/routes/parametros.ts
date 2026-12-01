@@ -24,69 +24,93 @@ function structure(flat: any) {
   for (const [group, fields] of Object.entries(STRUCTURE)) {
     s[group] = {};
     for (const [key, cl] of Object.entries(fields as any)) {
-      s[group][key] = flat[cl as string] ? Number(flat[cl as string]) : null;
+      const raw = flat[cl as string];
+      s[group][key] = raw !== undefined && raw !== null && raw !== '' ? Number(raw) : null;
     }
   }
   return s;
 }
 
+async function fetchStructuredParams() {
+  const params = await prisma.tp_param.findMany({
+    orderBy: { param_id: 'asc' },
+  });
+  const flat: any = {};
+  for (const r of params) flat[r.param_cl] = r.param_vl;
+  return structure(flat);
+}
+
 router.get('/', async (_req, res) => {
   try {
-    const params = await prisma.tp_param.findMany({
-      orderBy: { param_id: 'asc' }
-    });
-    
-    const flat: any = {};
-    for (const r of params) flat[r.param_cl] = r.param_vl;
-    
-    res.json(structure(flat));
+    res.set('Cache-Control', 'no-store');
+    const data = await fetchStructuredParams();
+    res.json(data);
   } catch (error: any) {
     console.error('Error al obtener parámetros:', error.message);
-    res.json({ humedad: {}, riego: {}, tanque: {}, comunicacion: {} });
+    res.status(500).json({ error: 'Error al obtener parámetros' });
   }
 });
 
-router.put('/', checkRole(['Administrador', 'Supervisor']), verificarPermiso('parametros.configurar'), async (req, res) => {
+const actualizarParametrosHandler = async (req: any, res: any) => {
   try {
-    const flat: any = {};
-    for (const [group, fields] of Object.entries(req.body)) {
+    const userId = req.user?.id ?? null;
+    const flat: Record<string, string> = {};
+
+    for (const [group, fields] of Object.entries(req.body || {})) {
+      if (!fields || typeof fields !== 'object') continue;
       for (const [key, value] of Object.entries(fields as any)) {
         const cl = STRUCTURE[group]?.[key];
-        if (cl) flat[cl] = String(value);
+        if (!cl) continue;
+        const num = Number(value);
+        if (value === '' || value === null || value === undefined || !Number.isFinite(num)) {
+          return res.status(400).json({ error: `Valor numérico inválido para ${group}.${key}` });
+        }
+        flat[cl] = String(num);
       }
     }
-    
-    for (const [cl, vl] of Object.entries(flat)) {
-      await prisma.tp_param.upsert({
-        where: { param_cl: cl as string },
-        update: { param_vl: vl as string, param_um: new Date() },
-        create: { param_cl: cl as string, param_vl: vl as string, param_um: new Date() }
-      });
+
+    const entries = Object.entries(flat);
+    if (entries.length === 0) {
+      return res.status(400).json({ error: 'No se recibieron parámetros válidos para actualizar' });
     }
-    
-    const params = await prisma.tp_param.findMany({
-      orderBy: { param_id: 'asc' }
-    });
-    const flat2: any = {};
-    for (const r of params) flat2[r.param_cl] = r.param_vl;
-    
-    res.json(structure(flat2));
+
+    const ahora = new Date();
+    await prisma.$transaction(
+      entries.map(([cl, vl]) =>
+        prisma.tp_param.upsert({
+          where: { param_cl: cl },
+          update: { param_vl: vl, param_um: ahora, param_iu: userId },
+          create: { param_cl: cl, param_vl: vl, param_um: ahora, param_iu: userId },
+        })
+      )
+    );
+
+    const updated = await fetchStructuredParams();
+    res.json(updated);
   } catch (error: any) {
     console.error('Error al actualizar parámetros:', error.message);
-    res.status(500).json({ error: 'Error al actualizar parámetros' });
+    res.status(500).json({ error: 'Error al actualizar parámetros en base de datos' });
   }
-});
+};
 
-router.post('/reset', checkRole(['Administrador']), async (_req, res) => {
+router.put('/', checkRole(['Administrador', 'Supervisor']), verificarPermiso('parametros.configurar'), actualizarParametrosHandler);
+router.patch('/', checkRole(['Administrador', 'Supervisor']), verificarPermiso('parametros.configurar'), actualizarParametrosHandler);
+
+router.post('/reset', checkRole(['Administrador']), async (req: any, res) => {
   try {
-    for (const [cl, vl] of Object.entries(DEFAULTS)) {
-      await prisma.tp_param.upsert({
-        where: { param_cl: cl },
-        update: { param_vl: vl, param_um: new Date() },
-        create: { param_cl: cl, param_vl: vl, param_um: new Date() }
-      });
-    }
-    res.json({ message: 'Parámetros restablecidos' });
+    const userId = req.user?.id ?? null;
+    const ahora = new Date();
+    await prisma.$transaction(
+      Object.entries(DEFAULTS).map(([cl, vl]) =>
+        prisma.tp_param.upsert({
+          where: { param_cl: cl },
+          update: { param_vl: vl, param_um: ahora, param_iu: userId },
+          create: { param_cl: cl, param_vl: vl, param_um: ahora, param_iu: userId },
+        })
+      )
+    );
+    const resetData = await fetchStructuredParams();
+    res.json(resetData);
   } catch (error: any) {
     console.error('Error al restablecer parámetros:', error.message);
     res.status(500).json({ error: 'Error al restablecer parámetros' });
