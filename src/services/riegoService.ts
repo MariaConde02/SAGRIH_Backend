@@ -683,6 +683,22 @@ export class RiegoService {
             where: { dispo_id: v.dispo_id },
             data: { dispo_et: 'Operativo' }
           });
+
+          // Asentar consumo calculado en TH_RIHRI si cerró con RIHRI_VL = 0 (riego programado/emergencia)
+          const ultimoRiego = await prisma.th_rihri.findFirst({
+            where: { cante_id: v.cante_id, rihri_ff: { lte: ahora } },
+            orderBy: { rihri_fi: 'desc' }
+          });
+          if (ultimoRiego && Number(ultimoRiego.rihri_vl || 0) === 0 && ultimoRiego.rihri_fi && ultimoRiego.rihri_ff) {
+            const pCaudal = await prisma.tp_param.findUnique({ where: { param_cl: 'RIEGO_CAUDAL_NOMINAL' } });
+            const caudal = parseFloat(pCaudal?.param_vl || '1.2');
+            const minutos = Math.max(0.1, (ultimoRiego.rihri_ff.getTime() - ultimoRiego.rihri_fi.getTime()) / 60000);
+            const consumo = Math.round(minutos * caudal * 100) / 100;
+            await prisma.th_rihri.update({
+              where: { rihri_id: ultimoRiego.rihri_id },
+              data: { rihri_vl: consumo }
+            });
+          }
         }
       }
     } catch (error: any) {
@@ -691,12 +707,24 @@ export class RiegoService {
   }
 
   /**
-   * Evalúa TT_PROGR para iniciar riegos automáticos programados cuando coincide la hora y día.
+   * Evalúa TT_PROGR para iniciar riegos automáticos programados cuando coincide la hora y día
+   * en zona horaria America/Caracas (GMT-4).
    */
   static async verificarProgramasRiego() {
     try {
       const ahora = new Date();
-      const diaNum = ahora.getDay() === 0 ? 7 : ahora.getDay();
+      const formatter = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/Caracas',
+        weekday: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
+      const parts = Object.fromEntries(formatter.formatToParts(ahora).map((p) => [p.type, p.value]));
+      const dayMap: Record<string, number> = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
+      const diaNum = dayMap[parts.weekday] || (ahora.getDay() === 0 ? 7 : ahora.getDay());
+      const horaCaracasH = parseInt(parts.hour, 10) % 24;
+      const horaCaracasM = parseInt(parts.minute, 10);
 
       const estop = await prisma.tt_estop.findFirst({
         where: { estop_av: true, estop_fn: { gt: ahora } }
@@ -713,21 +741,16 @@ export class RiegoService {
         include: { tm_cante: true }
       });
 
-      const horaLocalH = ahora.getHours();
-      const horaLocalM = ahora.getMinutes();
-      const horaUtcH = ahora.getUTCHours();
-      const horaUtcM = ahora.getUTCMinutes();
-
       for (const prog of programas) {
         if (!prog.progr_hi) continue;
+        if (prog.tm_cante?.cante_modo_manual) continue; // Respetar Modo Manual del cantero
         if (estop && estop.inver_id && prog.tm_cante?.inver_id === estop.inver_id) continue;
 
+        // crearPrograma guarda la hora local America/Caracas en los campos UTC del Date(1970-01-01)
         const hProg = prog.progr_hi.getUTCHours();
         const mProg = prog.progr_hi.getUTCMinutes();
 
-        const coincideUtc = (hProg === horaUtcH && mProg === horaUtcM);
-        const coincideLocal = (hProg === horaLocalH && mProg === horaLocalM);
-        if (!coincideUtc && !coincideLocal) continue;
+        if (hProg !== horaCaracasH || mProg !== horaCaracasM) continue;
 
         const dosMinAtras = new Date(ahora.getTime() - 2 * 60 * 1000);
         const yaEjecutado = await prisma.th_rihri.findFirst({
@@ -740,8 +763,17 @@ export class RiegoService {
 
         if (yaEjecutado) continue;
 
+        // No solapar si ya hay otro riego activo en el cantero
+        const riegoEnCurso = await prisma.th_rihri.findFirst({
+          where: {
+            cante_id: prog.cante_id,
+            OR: [{ rihri_ff: null }, { rihri_ff: { gt: ahora } }]
+          }
+        });
+        if (riegoEnCurso) continue;
+
         await RiegoService.ejecutarRiegoProgramado(prog.cante_id, prog.progr_id, prog.progr_dr);
-        console.log(`[RIEGO-PROGRAMADO] Riego iniciado en Cantero ${prog.cante_id} (Programa ID: ${prog.progr_id})`);
+        console.log(`[RIEGO-PROGRAMADO] Riego iniciado en Cantero ${prog.cante_id} (Programa ID: ${prog.progr_id}, ${String(horaCaracasH).padStart(2, '0')}:${String(horaCaracasM).padStart(2, '0')} VET)`);
       }
     } catch (error: any) {
       console.error('Service Error - verificarProgramasRiego:', error);

@@ -19,6 +19,9 @@
  */
 import { prisma } from '../db/prismaClient.js';
 import { notificarCriticos } from './telegramService.js';
+import { RiegoService } from './riegoService.js';
+
+let evaluacionEnCurso = false;
 
 export interface ResumenAlertas {
   creadas: number;
@@ -76,99 +79,129 @@ function fechaCorta(): string {
 
 export async function evaluarAlertas(): Promise<ResumenAlertas> {
   const resumen: ResumenAlertas = { creadas: 0, criticas: 0, resueltas: 0 };
-  const tipal = await cargarTipal();
-  if (!tipal) return resumen;
+  if (evaluacionEnCurso) return resumen;
+  evaluacionEnCurso = true;
+  try {
+    const tipal = await cargarTipal();
+    if (!tipal) return resumen;
 
-  // Parámetros de seguridad térmica (con valores por defecto si faltan)
-  const [pMinCrit, pMaxAlarma, pMaxCrit] = await Promise.all([
-    prisma.tp_param.findUnique({ where: { param_cl: 'TEMP_MIN_CRITICA' } }),
-    prisma.tp_param.findUnique({ where: { param_cl: 'TEMP_MAX_ALARMA' } }),
-    prisma.tp_param.findUnique({ where: { param_cl: 'TEMP_MAX_CRITICA' } }),
-  ]);
-  const tempMinCritica = parseFloat(pMinCrit?.param_vl || '18');
-  const tempMaxAlarma  = parseFloat(pMaxAlarma?.param_vl || '30');
-  const tempMaxCritica = parseFloat(pMaxCrit?.param_vl || '33');
+    // Parámetros de seguridad térmica y duración de riego de emergencia
+    const [pMinCrit, pMaxAlarma, pMaxCrit, pDurDefecto] = await Promise.all([
+      prisma.tp_param.findUnique({ where: { param_cl: 'TEMP_MIN_CRITICA' } }),
+      prisma.tp_param.findUnique({ where: { param_cl: 'TEMP_MAX_ALARMA' } }),
+      prisma.tp_param.findUnique({ where: { param_cl: 'TEMP_MAX_CRITICA' } }),
+      prisma.tp_param.findUnique({ where: { param_cl: 'RIEGO_DURACION_DEFECTO' } }),
+    ]);
+    const tempMinCritica = parseFloat(pMinCrit?.param_vl || '18');
+    const tempMaxAlarma  = parseFloat(pMaxAlarma?.param_vl || '30');
+    const tempMaxCritica = parseFloat(pMaxCrit?.param_vl || '33');
+    const duracionEmergencia = Math.max(1, parseInt(pDurDefecto?.param_vl || '10', 10) || 10);
 
-  // ── Regla hídrica: humedad de suelo vs TM_CULTI (CULTI_MI / CULTI_MA) ──────
-  const hidricas: any[] = await prisma.$queryRaw`
-    SELECT d.DISPO_ID AS dispo_id,
-           d.DISPO_TG  AS dispo_tg,
-           d.CANTE_ID  AS cante_id,
-           l.VALOR     AS valor,
-           l.UMBRAL_MIN AS umbral_min,
-           l.UMBRAL_MAX AS umbral_max
-      FROM TT_DISPO d
-      JOIN TM_TIPOD t ON t.TIPOD_ID = d.TIPOD_ID
-      LEFT JOIN TM_CANTE c  ON c.CANTE_ID  = d.CANTE_ID
-      LEFT JOIN TM_CULTI cu ON cu.CULTI_ID = c.CULTI_ID
-      JOIN LATERAL (
-        SELECT x.LECTU_VL AS VALOR,
-               COALESCE(c.CANTE_MI, cu.CULTI_MI) AS UMBRAL_MIN,
-               COALESCE(c.CANTE_MA, cu.CULTI_MA) AS UMBRAL_MAX
-          FROM TT_LECTU x
-         WHERE x.DISPO_ID = d.DISPO_ID
-           AND x.LECTU_FH >= NOW() - INTERVAL '5 minutes'
-         ORDER BY x.LECTU_FH DESC
-         LIMIT 1
-      ) l ON true
-     WHERE t.TIPOD_NM = 'Sensor Humedad'
-       AND d.DISPO_ET IN ('Operativo', 'Abierta')
-       AND l.VALOR IS NOT NULL
-       AND l.UMBRAL_MIN IS NOT NULL
-  `;
+    // ── Regla hídrica: humedad de suelo vs TM_CULTI (CULTI_MI / CULTI_MA) ──────
+    const hidricas: any[] = await prisma.$queryRaw`
+      SELECT d.DISPO_ID AS dispo_id,
+             d.DISPO_TG  AS dispo_tg,
+             d.CANTE_ID  AS cante_id,
+             c.INVER_ID  AS inver_id,
+             COALESCE(c.CANTE_MODO_MANUAL, false) AS modo_manual,
+             l.VALOR     AS valor,
+             l.UMBRAL_MIN AS umbral_min,
+             l.UMBRAL_MAX AS umbral_max
+        FROM TT_DISPO d
+        JOIN TM_TIPOD t ON t.TIPOD_ID = d.TIPOD_ID
+        LEFT JOIN TM_CANTE c  ON c.CANTE_ID  = d.CANTE_ID
+        LEFT JOIN TM_CULTI cu ON cu.CULTI_ID = c.CULTI_ID
+        JOIN LATERAL (
+          SELECT x.LECTU_VL AS VALOR,
+                 COALESCE(c.CANTE_MI, cu.CULTI_MI) AS UMBRAL_MIN,
+                 COALESCE(c.CANTE_MA, cu.CULTI_MA) AS UMBRAL_MAX
+            FROM TT_LECTU x
+           WHERE x.DISPO_ID = d.DISPO_ID
+             AND x.LECTU_FH >= NOW() - INTERVAL '5 minutes'
+           ORDER BY x.LECTU_FH DESC
+           LIMIT 1
+        ) l ON true
+       WHERE t.TIPOD_NM = 'Sensor Humedad'
+         AND d.DISPO_ET IN ('Operativo', 'Abierta')
+         AND l.VALOR IS NOT NULL
+         AND l.UMBRAL_MIN IS NOT NULL
+    `;
 
-  for (const h of hidricas) {
-    const valor = Number(h.valor);
-    const min = Number(h.umbral_min);
-    const max = h.umbral_max != null ? Number(h.umbral_max) : null;
-    const donde = `Cantero ${h.cante_id} · ${h.dispo_tg}`;
+    const ahora = new Date();
+    const estopActivo = await prisma.tt_estop.findFirst({
+      where: { estop_av: true, estop_fn: { gt: ahora } },
+      orderBy: { estop_id: 'desc' },
+      select: { inver_id: true },
+    });
 
-    let categoria: 'critica' | 'alta' | null = null;
-    let prefijo = '';
-    let titulo = '';
-    let detalle = '';
+    for (const h of hidricas) {
+      const valor = Number(h.valor);
+      const min = Number(h.umbral_min);
+      const max = h.umbral_max != null ? Number(h.umbral_max) : null;
+      const donde = `Cantero ${h.cante_id} · ${h.dispo_tg}`;
 
-    if (valor <= min - MARGEN_CRITICO_HIEDRA) {
-      categoria = 'critica';
-      prefijo = 'Humedad crítica';
-      titulo = `Humedad crítica en ${donde}`;
-      detalle = `Humedad de suelo ${valor.toFixed(1)}% ≤ ${min - MARGEN_CRITICO_HIEDRA}% (mínimo del cultivo CULTI_MI: ${min}%).`;
-    } else if (valor < min) {
-      categoria = 'alta';
-      prefijo = 'Humedad baja';
-      titulo = `Humedad por debajo del mínimo en ${donde}`;
-      detalle = `Humedad de suelo ${valor.toFixed(1)}% < mínimo del cultivo CULTI_MI: ${min}%.`;
-    } else if (max != null && valor > max) {
-      categoria = 'alta';
-      prefijo = 'Humedad excesiva';
-      titulo = `Humedad por encima del máximo en ${donde}`;
-      detalle = `Humedad de suelo ${valor.toFixed(1)}% > máximo del cultivo CULTI_MA: ${max}%. Riesgo de encharcamiento.`;
-    }
+      let categoria: 'critica' | 'alta' | null = null;
+      let prefijo = '';
+      let titulo = '';
+      let detalle = '';
 
-    if (categoria) {
-      if (await yaAlertada(h.dispo_id, prefijo)) continue;
-
-      await prisma.tt_alert.create({
-        data: {
-          dispo_id: h.dispo_id,
-          tipal_id: categoria === 'critica' ? tipal.critica : tipal.alta,
-          alert_ti: `${prefijo}: ${titulo}. ${detalle}`,
-        },
-      });
-      resumen.creadas++;
-
-      if (categoria === 'critica') {
-        resumen.criticas++;
-        // Las alertas hídricas son críticas pero NO son de Mantenimiento:
-        // no se adjunta botón de resolución (solo aplica a alertas de mantenimiento).
-        notificarCriticos('Alerta hídrica crítica', `<b>${titulo}</b>\n${detalle}\n${fechaCorta()}`);
+      if (valor <= min - MARGEN_CRITICO_HIEDRA) {
+        categoria = 'critica';
+        prefijo = 'Humedad crítica';
+        titulo = `Humedad crítica en ${donde}`;
+        detalle = `Humedad de suelo ${valor.toFixed(1)}% ≤ ${min - MARGEN_CRITICO_HIEDRA}% (mínimo del cultivo CULTI_MI: ${min}%).`;
+      } else if (valor < min) {
+        categoria = 'alta';
+        prefijo = 'Humedad baja';
+        titulo = `Humedad por debajo del mínimo en ${donde}`;
+        detalle = `Humedad de suelo ${valor.toFixed(1)}% < mínimo del cultivo CULTI_MI: ${min}%.`;
+      } else if (max != null && valor > max) {
+        categoria = 'alta';
+        prefijo = 'Humedad excesiva';
+        titulo = `Humedad por encima del máximo en ${donde}`;
+        detalle = `Humedad de suelo ${valor.toFixed(1)}% > máximo del cultivo CULTI_MA: ${max}%. Riesgo de encharcamiento.`;
       }
-      console.log(`[ALERTAS] ${categoria.toUpperCase()} · ${titulo}`);
-    } else {
-      // Dentro de rango: resolver alertas hídricas activas de este dispositivo
-      resumen.resueltas += await resolverAlertas(h.dispo_id, ['Humedad crítica', 'Humedad baja', 'Humedad excesiva']);
+
+      if (categoria) {
+        if (await yaAlertada(h.dispo_id, prefijo)) continue;
+
+        await prisma.tt_alert.create({
+          data: {
+            dispo_id: h.dispo_id,
+            tipal_id: categoria === 'critica' ? tipal.critica : tipal.alta,
+            alert_ti: `${prefijo}: ${titulo}. ${detalle}`,
+          },
+        });
+        resumen.creadas++;
+
+        if (categoria === 'critica') {
+          resumen.criticas++;
+          // Las alertas hídricas son críticas pero NO son de Mantenimiento:
+          // no se adjunta botón de resolución (solo aplica a alertas de mantenimiento).
+          notificarCriticos('Alerta hídrica crítica', `<b>${titulo}</b>\n${detalle}\n${fechaCorta()}`);
+
+          // Disparar riego de emergencia automático (TH_RIHRI + TT_DISPO) respetando E-STOP y Modo Manual
+          const bloqueadoPorEstop = Boolean(estopActivo && (!estopActivo.inver_id || estopActivo.inver_id === h.inver_id));
+          if (h.cante_id && !h.modo_manual && !bloqueadoPorEstop) {
+            const riegoEnCurso = await prisma.th_rihri.findFirst({
+              where: {
+                cante_id: h.cante_id,
+                OR: [{ rihri_ff: null }, { rihri_ff: { gt: ahora } }],
+              },
+              select: { rihri_id: true },
+            });
+            if (!riegoEnCurso) {
+              await RiegoService.ejecutarRiegoEmergencia(h.cante_id, duracionEmergencia);
+              console.log(`[RIEGO-EMERGENCIA] Riego de emergencia iniciado en Cantero ${h.cante_id} (${duracionEmergencia} min) por humedad crítica (${valor.toFixed(1)}%).`);
+            }
+          }
+        }
+        console.log(`[ALERTAS] ${categoria.toUpperCase()} · ${titulo}`);
+      } else {
+        // Dentro de rango: resolver alertas hídricas activas de este dispositivo
+        resumen.resueltas += await resolverAlertas(h.dispo_id, ['Humedad crítica', 'Humedad baja', 'Humedad excesiva']);
+      }
     }
-  }
 
   // ── Regla térmica: Sensor Ambiente (°C) vs seguridad térmica (TP_PARAM) ────
   const termicas: any[] = await prisma.$queryRaw`
@@ -247,4 +280,7 @@ export async function evaluarAlertas(): Promise<ResumenAlertas> {
   }
 
   return resumen;
+  } finally {
+    evaluacionEnCurso = false;
+  }
 }

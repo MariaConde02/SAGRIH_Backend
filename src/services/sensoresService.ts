@@ -1,4 +1,7 @@
 import { prisma } from '../db/prismaClient.js';
+import { evaluarAlertas } from './alertService.js';
+
+let ultimaEvaluacionAlertasMs = 0;
 
 export async function obtenerNivelTanque() {
   const params = await prisma.tp_param.findMany({
@@ -161,6 +164,15 @@ export async function insertarLecturas(lecturas: any[]) {
 
     const dbInfo = getSanitizedDbInfo();
     console.log(`[Telemetría][TT_LECTU] Persistidas ${result.count} lecturas exitosamente en ${dbInfo} a las ${timestampActual.toISOString()}`);
+
+    // Evaluar reglas hídricas/térmicas y riego de emergencia en segundo plano (máx. 1 vez cada 5 s)
+    const ahoraMs = Date.now();
+    if (result.count > 0 && ahoraMs - ultimaEvaluacionAlertasMs >= 5000) {
+      ultimaEvaluacionAlertasMs = ahoraMs;
+      evaluarAlertas().catch((err) => {
+        console.error('[Telemetría][evaluarAlertas] Error asíncrono:', err?.message || err);
+      });
+    }
 
     return {
       insertadas: result.count,
