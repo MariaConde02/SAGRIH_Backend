@@ -170,8 +170,9 @@ router.get('/', async (_req, res) => {
     res.json(dispositivos.map(r => ({
       id: r.dispo_id,
       tipo: r.tm_tipod?.tipod_nm,
+      tipoId: r.tipod_id,
       modelo: r.dispo_tg,
-      asignacion: r.tm_cante?.cante_nm,
+      asignacion: r.tm_cante?.cante_nm || 'Sin asignar',
       canteroId: r.cante_id,
       estado: r.dispo_et,
       invernaderoId: r.inver_id,
@@ -371,7 +372,84 @@ router.post('/', checkRole(['Administrador', 'Supervisor']), async (req, res) =>
   }
 });
 
-router.put('/:id', checkRole(['Administrador', 'Supervisor']), async (req, res) => {
+router.patch('/:id/asignacion', checkRole(['Administrador', 'Ingeniero', 'Supervisor']), async (req, res) => {
+  try {
+    const dispoId = String(req.params.id || '').trim();
+    const rawCanteroId = req.body?.canteroId !== undefined ? req.body.canteroId : req.body?.cante_id;
+    const targetCanteroId =
+      rawCanteroId === null || rawCanteroId === undefined || String(rawCanteroId).trim() === ''
+        ? null
+        : String(rawCanteroId).trim();
+
+    const actual = await prisma.tt_dispo.findFirst({
+      where: { dispo_id: dispoId, deletedAt: null },
+      include: { tm_tipod: true, tm_cante: true },
+    });
+
+    if (!actual) {
+      return res.status(404).json({ error: `Dispositivo "${dispoId}" no encontrado.` });
+    }
+
+    let canteroDestino: { cante_id: string; cante_nm: string; inver_id: string | null } | null = null;
+    if (targetCanteroId !== null) {
+      canteroDestino = await prisma.tm_cante.findFirst({
+        where: { cante_id: targetCanteroId, deletedAt: null },
+        select: { cante_id: true, cante_nm: true, inver_id: true },
+      });
+      if (!canteroDestino) {
+        return res.status(404).json({ error: `El cantero destino "${targetCanteroId}" no existe o fue eliminado.` });
+      }
+    }
+
+    const origenDesc = actual.tm_cante
+      ? `${actual.tm_cante.cante_nm} (${actual.cante_id})`
+      : actual.cante_id || 'Sin asignar';
+    const destinoDesc = canteroDestino
+      ? `${canteroDestino.cante_nm} (${canteroDestino.cante_id})`
+      : 'Sin asignar';
+
+    const actualizado = await prisma.$transaction(async (tx) => {
+      const updated = await tx.tt_dispo.update({
+        where: { dispo_id: dispoId },
+        data: {
+          cante_id: targetCanteroId,
+          inver_id: canteroDestino?.inver_id ?? actual.inver_id,
+        },
+        include: { tm_tipod: true, tm_cante: true },
+      });
+
+      await tx.th_audit.create({
+        data: {
+          usuar_id: req.user?.id ?? null,
+          audit_ac: 'Configuración de Sensores',
+          audit_ds: `Dispositivo ${dispoId} reasignado en TT_DISPO.CANTE_ID: ${origenDesc} -> ${destinoDesc}`,
+        },
+      });
+
+      return updated;
+    });
+
+    res.json({
+      dispositivo: {
+        id: actualizado.dispo_id,
+        tipo: actualizado.tm_tipod?.tipod_nm,
+        tipoId: actualizado.tipod_id,
+        modelo: actualizado.dispo_tg,
+        asignacion: actualizado.tm_cante?.cante_nm || 'Sin asignar',
+        canteroId: actualizado.cante_id,
+        estado: actualizado.dispo_et,
+        invernaderoId: actualizado.inver_id,
+        simulado: actualizado.dispo_sm,
+      },
+      mensaje: `Sensor ${dispoId} ${targetCanteroId ? `asignado a ${destinoDesc}` : 'dejado sin cantero asignado'}.`,
+    });
+  } catch (error: any) {
+    console.error('Error al reasignar dispositivo en TT_DISPO:', error.message);
+    res.status(500).json({ error: 'Error al actualizar la asignación del dispositivo' });
+  }
+});
+
+router.put('/:id', checkRole(['Administrador', 'Ingeniero', 'Supervisor']), async (req, res) => {
   try {
     const { tipoId, modelo, canteroId, estado, invernaderoId } = req.body;
     

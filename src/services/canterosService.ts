@@ -14,6 +14,7 @@ export class CanterosService {
       include: {
         tm_culti: { include: { tm_categ: true } },
         tt_dispo: {
+          where: { deletedAt: null },
           include: {
             tm_tipod: true,
             tt_lectu: {
@@ -62,8 +63,12 @@ export class CanterosService {
         id: d.dispo_id,
         tag: d.dispo_tg,
         tipoId: d.tipod_id,
+        tipo: d.tm_tipod?.tipod_nm || null,
         estado: d.dispo_et
       })),
+      tieneSensorHumedad: r.tt_dispo.some((d: any) =>
+        d.tm_tipod?.tipod_nm?.toLowerCase().includes('humedad')
+      ),
       humedadActual: (() => {
         const sensoresHum = r.tt_dispo.filter((d: any) => d.tm_tipod?.tipod_nm?.toLowerCase().includes('humedad'));
         let sum = 0, count = 0;
@@ -226,6 +231,7 @@ export class CanterosService {
       include: {
         tm_culti: true,
         tt_dispo: {
+          where: { deletedAt: null },
           include: {
             tm_tipod: true,
             tt_lectu: {
