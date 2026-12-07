@@ -3,6 +3,7 @@ import { evaluarAlertas } from './alertService.js';
 import { notificarCriticos } from './telegramService.js';
 
 let ultimaEvaluacionAlertasMs = 0;
+export const VENTANA_VIGENCIA_TELEMETRIA_MS = 2 * 60 * 1000; // 120.000 ms (2 minutos)
 export const ESTADOS_ALERTA_ABIERTOS = ['activa', 'atendida', 'Pendiente', 'En revisión'];
 export const PREFIJO_ALERTA_DESCONEXION = 'Sensor de Humedad Desconectado';
 export const PREFIJO_ALERTA_PERDIDA_COM = 'Sensor Desconectado - Pérdida de comunicación';
@@ -24,12 +25,14 @@ export async function obtenerNivelTanque() {
   const alertaBaja = flat.TANQUE_ALERTA_BAJA || 20;
   const alertaCritica = flat.TANQUE_ALERTA_CRITICA || 10;
 
-  // Ventana de vigencia de 5 minutos para telemetría física en vivo (Verdad Absoluta)
-  const ventanaVigente = new Date(Date.now() - 5 * 60 * 1000);
+  // Ventana de vigencia de 2 minutos para telemetría física en vivo (Verdad Absoluta)
+  const ventanaVigente = new Date(Date.now() - VENTANA_VIGENCIA_TELEMETRIA_MS);
 
   const sensorResult = await prisma.tt_lectu.findMany({
     where: {
       tt_dispo: {
+        deletedAt: null,
+        dispo_et: { notIn: ['Desconectado', 'Inactivo', 'offline'] },
         tm_tipod: { tipod_nm: 'Sensor Nivel Tanque' }
       },
       lectu_fh: { gte: ventanaVigente }
@@ -53,7 +56,7 @@ export async function obtenerNivelTanque() {
     sensorConectado = true;
     fecha = sensorResult[0].lectu_fh.toISOString();
   } else {
-    // Sin telemetría física en los últimos 5 minutos:
+    // Sin telemetría física en los últimos 2 minutos:
     // Estimación matemática a partir del consumo acumulado en TH_RIHRI (últimos 7 días)
     const consumoResult = await prisma.$queryRaw<any[]>`
       SELECT COALESCE(SUM(RIHRI_VL), 0) as total
@@ -93,8 +96,8 @@ export async function obtenerNivelTanque() {
 }
 
 export async function obtenerAmbiente() {
-  // Ventana de vigencia de 5 minutos: si no hay lecturas en este lapso, el sensor se considera desconectado / sin datos
-  const ventanaVigente = new Date(Date.now() - 5 * 60 * 1000);
+  // Ventana de vigencia de 2 minutos: si no hay lecturas en este lapso, el sensor se considera desconectado / sin datos
+  const ventanaVigente = new Date(Date.now() - VENTANA_VIGENCIA_TELEMETRIA_MS);
 
   const result = await prisma.$queryRaw<any[]>`
     SELECT DISTINCT ON (l.UNIDM_ID)
@@ -103,7 +106,9 @@ export async function obtenerAmbiente() {
      JOIN TT_DISPO d ON d.DISPO_ID = l.DISPO_ID
      JOIN TM_TIPOD t ON t.TIPOD_ID = d.TIPOD_ID
      JOIN TM_UNIDM u ON u.UNIDM_ID = l.UNIDM_ID
-     WHERE (t.TIPOD_ID = 3 OR LOWER(t.TIPOD_NM) LIKE '%ambiente%' OR LOWER(d.DISPO_TG) LIKE '%ambiente%')
+     WHERE d."deletedAt" IS NULL
+       AND LOWER(COALESCE(d.DISPO_ET, '')) NOT IN ('desconectado', 'inactivo', 'offline')
+       AND (t.TIPOD_ID = 3 OR LOWER(t.TIPOD_NM) LIKE '%ambiente%' OR LOWER(d.DISPO_TG) LIKE '%ambiente%')
        AND l.LECTU_FH >= ${ventanaVigente}
      ORDER BY l.UNIDM_ID, l.LECTU_FH DESC
   `;

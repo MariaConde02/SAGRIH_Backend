@@ -6,13 +6,14 @@ import { enviarCorreoHTML, generarPlantillaCierreDiario } from './email.service.
 import { RiegoService } from './riegoService.js';
 import {
   PREFIJO_ALERTA_PERDIDA_COM,
+  VENTANA_VIGENCIA_TELEMETRIA_MS,
   crearAlertaDesconexionDedup,
   getUltimoHeartbeatPorDispo,
   marcarEstadoConexionDispo,
   resolverTipalDesconexionId,
 } from './sensoresService.js';
 
-const LIMITE_INACTIVIDAD_SENSOR_MS = 2 * 60 * 1000; // 120.000 ms (2 minutos para demo)
+const LIMITE_INACTIVIDAD_SENSOR_MS = VENTANA_VIGENCIA_TELEMETRIA_MS; // 120.000 ms (2 minutos para demo)
 
 /**
  * Rollup diario de telemetría y Purga TTL (Módulo 7: Monitoreo y Almacenamiento).

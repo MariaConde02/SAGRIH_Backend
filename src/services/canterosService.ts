@@ -1,5 +1,6 @@
 import { prisma } from '../db/prismaClient.js';
 import { RiegoService } from './riegoService.js';
+import { VENTANA_VIGENCIA_TELEMETRIA_MS } from './sensoresService.js';
 
 /**
  * Determina si un dispositivo registrado en TT_DISPO corresponde a un sensor
@@ -37,8 +38,8 @@ export class CanterosService {
     // Sincronizar automáticamente el estado de válvulas cuyos riegos ya concluyeron
     await RiegoService.sincronizarValvulasVencidas();
 
-    // Ventana de vigencia de 5 minutos para telemetría física en vivo (Verdad Absoluta)
-    const ventanaVigente = new Date(Date.now() - 5 * 60 * 1000);
+    // Ventana de vigencia de 2 minutos para telemetría física en vivo (Verdad Absoluta)
+    const ventanaVigente = new Date(Date.now() - VENTANA_VIGENCIA_TELEMETRIA_MS);
 
     const canteros = await prisma.tm_cante.findMany({
       where: { deletedAt: null },
@@ -260,8 +261,8 @@ export class CanterosService {
   }
 
   static async getCanteroDashboard(canteroId: string) {
-    // Ventana de vigencia de 5 minutos para telemetría física en vivo (Verdad Absoluta)
-    const ventanaVigente = new Date(Date.now() - 5 * 60 * 1000);
+    // Ventana de vigencia de 2 minutos para telemetría física en vivo (Verdad Absoluta)
+    const ventanaVigente = new Date(Date.now() - VENTANA_VIGENCIA_TELEMETRIA_MS);
 
     const cantero = await prisma.tm_cante.findFirst({
       where: { cante_id: canteroId, deletedAt: null },
@@ -316,10 +317,12 @@ export class CanterosService {
           : 75)
       : null;
 
-    // Calcular humedad actual únicamente si existen sensores activos con lectura en los últimos 5 minutos (Verdad Absoluta)
+    // Calcular humedad actual únicamente si existen sensores activos con lectura en los últimos 2 minutos (Verdad Absoluta)
     let humedadActual: number | null = null;
+    let lastUpdate: string | null = null;
     if (tieneSensores) {
       let sum = 0, count = 0;
+      let latest: Date | null = null;
       for (const s of sensoresHum) {
         const estadoDispo = String(s.dispo_et || '').trim().toLowerCase();
         if (estadoDispo === 'desconectado' || estadoDispo === 'inactivo' || estadoDispo === 'offline') {
@@ -327,6 +330,8 @@ export class CanterosService {
         }
         const l = s.tt_lectu?.[0];
         if (l && l.lectu_fh && new Date(l.lectu_fh) >= ventanaVigente) {
+          const dt = new Date(l.lectu_fh);
+          if (!latest || dt > latest) latest = dt;
           const valStr = l.lectu_vl;
           if (valStr != null) {
             const val = Number(valStr);
@@ -338,6 +343,7 @@ export class CanterosService {
         }
       }
       humedadActual = count > 0 ? Math.round((sum / count) * 10) / 10 : null;
+      lastUpdate = latest ? latest.toISOString() : null;
     }
 
     // 2. Rango de tiempo para eventos de hoy
@@ -521,6 +527,7 @@ export class CanterosService {
         tieneSensores,
         motivoSinMetricas,
         humedadActual: humedadActual !== null ? Math.round(humedadActual) : null,
+        lastUpdate,
         umbralMin: umbralMin !== null ? Math.round(umbralMin) : null,
         umbralMax: umbralMax !== null ? Math.round(umbralMax) : null,
       },
