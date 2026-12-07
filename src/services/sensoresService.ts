@@ -1,7 +1,9 @@
 import { prisma } from '../db/prismaClient.js';
 import { evaluarAlertas } from './alertService.js';
+import { notificarCriticos } from './telegramService.js';
 
 let ultimaEvaluacionAlertasMs = 0;
+const PREFIJO_ALERTA_DESCONEXION = 'Sensor de Humedad Desconectado';
 
 export async function obtenerNivelTanque() {
   const params = await prisma.tp_param.findMany({
@@ -128,13 +130,28 @@ function getSanitizedDbInfo(): string {
   }
 }
 
+async function resolverTipalDesconexionId(): Promise<number> {
+  const crit = await prisma.tm_tipal.findFirst({
+    where: {
+      OR: [
+        { tipal_nm: { contains: 'crític', mode: 'insensitive' } },
+        { tipal_nm: { contains: 'critic', mode: 'insensitive' } },
+        { tipal_nm: { equals: 'alta', mode: 'insensitive' } },
+        { tipal_nm: { equals: 'media', mode: 'insensitive' } },
+      ],
+    },
+    orderBy: { tipal_id: 'asc' },
+  });
+  return crit?.tipal_id ?? 1;
+}
+
 export async function insertarLecturas(lecturas: any[]) {
   if (!lecturas || !Array.isArray(lecturas) || lecturas.length === 0) {
-    return { insertadas: 0, dbHost: getSanitizedDbInfo() };
+    return { insertadas: 0, desconectadas: 0, alertasCreadas: 0, dbHost: getSanitizedDbInfo() };
   }
 
-  // Filtrar y validar lecturas con campos obligatorios y formatos numéricos correctos
-  const validLecturas = lecturas.filter(l => (
+  // Filtrar lecturas con formato estructural válido (incluyendo centinela -1 / estado DESCONECTADO)
+  const parsedLecturas = lecturas.filter(l => (
     l &&
     typeof l.dispo_id === 'string' &&
     l.dispo_id.trim().length > 0 &&
@@ -145,29 +162,158 @@ export async function insertarLecturas(lecturas: any[]) {
     l.unidm_id !== null &&
     !isNaN(Number(l.unidm_id))
   ));
-  
-  if (validLecturas.length === 0) {
-    return { insertadas: 0, dbHost: getSanitizedDbInfo() };
+
+  if (parsedLecturas.length === 0) {
+    return { insertadas: 0, desconectadas: 0, alertasCreadas: 0, dbHost: getSanitizedDbInfo() };
   }
 
   try {
     const timestampActual = new Date();
-    const result = await prisma.tt_lectu.createMany({
-      data: validLecturas.map(l => ({
-        dispo_id: String(l.dispo_id).trim(),
-        lectu_vl: Number(l.lectu_vl),
-        unidm_id: Number(l.unidm_id),
-        lectu_fh: l.lectu_fh ? new Date(l.lectu_fh) : timestampActual
-      })),
-      skipDuplicates: true
+    const dispoIdsUnicos = Array.from(new Set(parsedLecturas.map(l => String(l.dispo_id).trim())));
+
+    // Consultar dispositivos existentes en TT_DISPO para validar FK y enriquecer alertas
+    const disposExistentes = await prisma.tt_dispo.findMany({
+      where: { dispo_id: { in: dispoIdsUnicos }, deletedAt: null },
+      include: { tm_tipod: true, tm_cante: true },
     });
+    const mapaDispos = new Map(disposExistentes.map(d => [d.dispo_id, d]));
+
+    const lecturasValidas: Array<{ dispo_id: string; lectu_vl: number; unidm_id: number; lectu_fh: Date }> = [];
+    const disposDesconectados = new Set<string>();
+    const disposReconectados = new Set<string>();
+
+    for (const l of parsedLecturas) {
+      const dispoId = String(l.dispo_id).trim();
+      const valor = Number(l.lectu_vl);
+      const estadoTxt = String(l.estado || '').trim().toUpperCase();
+      const esCentinelaDesconexion = valor === -1 || valor < 0 || estadoTxt === 'DESCONECTADO';
+
+      if (!mapaDispos.has(dispoId)) {
+        // Si ningún dispositivo del lote existe, se dejará fallar más abajo o retornará 0;
+        // si hay otros válidos, omitimos los aún no registrados para no abortar el lote entero por P2003.
+        console.warn(`[Telemetría] Dispositivo "${dispoId}" no registrado en TT_DISPO; lectura omitida.`);
+        continue;
+      }
+
+      if (esCentinelaDesconexion) {
+        // Centinela de desconexión (-1): NUNCA guardar en TT_LECTU ni disparar riego de emergencia
+        disposDesconectados.add(dispoId);
+      } else {
+        lecturasValidas.push({
+          dispo_id: dispoId,
+          lectu_vl: valor,
+          unidm_id: Number(l.unidm_id),
+          lectu_fh: l.lectu_fh ? new Date(l.lectu_fh) : timestampActual,
+        });
+        disposReconectados.add(dispoId);
+      }
+    }
+
+    // 1. Procesar desconexiones físicas: alerta deduped en TT_ALERT + estado 'Desconectado' en TT_DISPO
+    let alertasCreadas = 0;
+    if (disposDesconectados.size > 0) {
+      const tipalDesconexionId = await resolverTipalDesconexionId();
+
+      for (const dispoId of disposDesconectados) {
+        const dispo = mapaDispos.get(dispoId);
+        if (!dispo) continue;
+
+        // Evitar duplicar alertas activas/no resueltas para este dispositivo en ciclos Heartbeat/Delta
+        const alertaExistente = await prisma.tt_alert.findFirst({
+          where: {
+            dispo_id: dispoId,
+            alert_ea: { in: ['activa', 'atendida', 'Pendiente', 'En revisión'] },
+            alert_ti: { startsWith: PREFIJO_ALERTA_DESCONEXION },
+          },
+          select: { alert_id: true },
+        });
+
+        if (!alertaExistente) {
+          const nombreBase = dispo.dispo_tg ? `${dispo.dispo_tg} (${dispo.dispo_id})` : dispo.dispo_id;
+          const sectorTxt = dispo.tm_cante?.cante_nm
+            ? ` en ${dispo.tm_cante.cante_nm}`
+            : dispo.cante_id
+              ? ` en Cantero ${dispo.cante_id}`
+              : '';
+          const mensaje = `${PREFIJO_ALERTA_DESCONEXION}: ${nombreBase}${sectorTxt}. Sin señal válida en sonda (RAW 4095/0).`.slice(0, 255);
+
+          await prisma.tt_alert.create({
+            data: {
+              dispo_id: dispoId,
+              tipal_id: tipalDesconexionId,
+              alert_ti: mensaje,
+              alert_fd: timestampActual,
+              alert_ea: 'activa',
+            },
+          });
+          alertasCreadas++;
+          console.warn(`[ALERTAS][DESCONEXIÓN] Nueva alerta registrada en TT_ALERT -> ${mensaje}`);
+
+          notificarCriticos(
+            PREFIJO_ALERTA_DESCONEXION,
+            `<b>${nombreBase}</b>${sectorTxt}\nLectura física interrumpida (RAW 4095 / 0). Riego de emergencia bloqueado.`,
+          );
+        }
+
+        if (dispo.dispo_et !== 'Desconectado') {
+          await prisma.$transaction([
+            prisma.tt_dispo.update({
+              where: { dispo_id: dispoId },
+              data: { dispo_et: 'Desconectado' },
+            }),
+            prisma.tt_logco.create({
+              data: { dispo_id: dispoId, logco_ev: 'offline', logco_fh: timestampActual },
+            }),
+          ]);
+        }
+      }
+    }
+
+    // 2. Si un sensor que estaba desconectado vuelve a enviar lectura válida, restaurarlo y resolver alerta
+    for (const dispoId of disposReconectados) {
+      const dispo = mapaDispos.get(dispoId);
+      if (!dispo) continue;
+
+      if (dispo.dispo_et === 'Desconectado') {
+        await prisma.$transaction([
+          prisma.tt_dispo.update({
+            where: { dispo_id: dispoId },
+            data: { dispo_et: 'Operativo' },
+          }),
+          prisma.tt_logco.create({
+            data: { dispo_id: dispoId, logco_ev: 'online', logco_fh: timestampActual },
+          }),
+        ]);
+      }
+
+      await prisma.tt_alert.updateMany({
+        where: {
+          dispo_id: dispoId,
+          alert_ea: { in: ['activa', 'atendida', 'Pendiente', 'En revisión'] },
+          alert_ti: { startsWith: PREFIJO_ALERTA_DESCONEXION },
+        },
+        data: { alert_ea: 'resuelta' },
+      });
+    }
+
+    // 3. Persistir únicamente las lecturas válidas reales en TT_LECTU
+    let insertadasCount = 0;
+    if (lecturasValidas.length > 0) {
+      const result = await prisma.tt_lectu.createMany({
+        data: lecturasValidas,
+        skipDuplicates: true
+      });
+      insertadasCount = result.count;
+    }
 
     const dbInfo = getSanitizedDbInfo();
-    console.log(`[Telemetría][TT_LECTU] Persistidas ${result.count} lecturas exitosamente en ${dbInfo} a las ${timestampActual.toISOString()}`);
+    console.log(
+      `[Telemetría][TT_LECTU] Válidas: ${insertadasCount} | Desconectados (-1): ${disposDesconectados.size} | Alertas nuevas: ${alertasCreadas} (${dbInfo})`,
+    );
 
-    // Evaluar reglas hídricas/térmicas y riego de emergencia en segundo plano (máx. 1 vez cada 5 s)
+    // Evaluar reglas hídricas/térmicas solo cuando hubo lecturas válidas reales
     const ahoraMs = Date.now();
-    if (result.count > 0 && ahoraMs - ultimaEvaluacionAlertasMs >= 5000) {
+    if (insertadasCount > 0 && ahoraMs - ultimaEvaluacionAlertasMs >= 5000) {
       ultimaEvaluacionAlertasMs = ahoraMs;
       evaluarAlertas().catch((err) => {
         console.error('[Telemetría][evaluarAlertas] Error asíncrono:', err?.message || err);
@@ -175,12 +321,14 @@ export async function insertarLecturas(lecturas: any[]) {
     }
 
     return {
-      insertadas: result.count,
+      insertadas: insertadasCount,
+      desconectadas: disposDesconectados.size,
+      alertasCreadas,
       timestamp: timestampActual.toISOString(),
       dbHost: dbInfo
     };
   } catch (error: any) {
-    console.error('❌ [sensoresService.insertarLecturas] Error al ejecutar prisma.tt_lectu.createMany:');
+    console.error('❌ [sensoresService.insertarLecturas] Error al ejecutar persistencia de telemetría:');
     console.error(' - Código Prisma:', error?.code || 'N/A');
     console.error(' - Mensaje:', error?.message);
     if (error?.meta) {

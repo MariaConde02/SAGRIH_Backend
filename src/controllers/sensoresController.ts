@@ -43,10 +43,11 @@ export async function insertarLecturas(req, res) {
 
     const result = await sensoresService.insertarLecturas(lecturas);
 
-    if (result.insertadas === 0) {
+    if (result.insertadas === 0 && (result.desconectadas ?? 0) === 0) {
       return res.status(400).json({
-        error: 'No se insertaron lecturas: ninguna contiene los campos obligatorios válidos (dispo_id, lectu_vl numérico, unidm_id numérico)',
+        error: 'No se insertaron lecturas: ninguna contiene un dispositivo válido registrado ni campos obligatorios válidos (dispo_id, lectu_vl numérico, unidm_id numérico)',
         insertadas: 0,
+        desconectadas: 0,
         dbHost: result.dbHost
       });
     }

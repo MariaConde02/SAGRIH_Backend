@@ -102,6 +102,10 @@ export class CanterosService {
         const sensoresHum = r.tt_dispo.filter((d: any) => esSensorHumedadDispositivo(d));
         let sum = 0, count = 0;
         for (const s of sensoresHum) {
+          const estadoDispo = String(s.dispo_et || '').trim().toLowerCase();
+          if (estadoDispo === 'desconectado' || estadoDispo === 'inactivo' || estadoDispo === 'offline') {
+            continue;
+          }
           const l = s.tt_lectu?.[0];
           if (l && l.lectu_fh && new Date(l.lectu_fh) >= ventanaVigente) {
             const valStr = l.lectu_vl;
@@ -120,6 +124,10 @@ export class CanterosService {
         const sensoresHum = r.tt_dispo.filter((d: any) => esSensorHumedadDispositivo(d));
         let latest: Date | null = null;
         for (const s of sensoresHum) {
+          const estadoDispo = String(s.dispo_et || '').trim().toLowerCase();
+          if (estadoDispo === 'desconectado' || estadoDispo === 'inactivo' || estadoDispo === 'offline') {
+            continue;
+          }
           const l = s.tt_lectu?.[0];
           if (l && l.lectu_fh && new Date(l.lectu_fh) >= ventanaVigente) {
             const dt = new Date(l.lectu_fh);
@@ -308,11 +316,15 @@ export class CanterosService {
           : 75)
       : null;
 
-    // Calcular humedad actual únicamente si existen sensores con lectura en los últimos 5 minutos (Verdad Absoluta)
+    // Calcular humedad actual únicamente si existen sensores activos con lectura en los últimos 5 minutos (Verdad Absoluta)
     let humedadActual: number | null = null;
     if (tieneSensores) {
       let sum = 0, count = 0;
       for (const s of sensoresHum) {
+        const estadoDispo = String(s.dispo_et || '').trim().toLowerCase();
+        if (estadoDispo === 'desconectado' || estadoDispo === 'inactivo' || estadoDispo === 'offline') {
+          continue;
+        }
         const l = s.tt_lectu?.[0];
         if (l && l.lectu_fh && new Date(l.lectu_fh) >= ventanaVigente) {
           const valStr = l.lectu_vl;
