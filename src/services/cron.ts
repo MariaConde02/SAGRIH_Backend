@@ -4,6 +4,15 @@ import { evaluarAlertas } from './alertService.js';
 import { notificarCriticos, enviarMensajeTelegram } from './telegramService.js';
 import { enviarCorreoHTML, generarPlantillaCierreDiario } from './email.service.js';
 import { RiegoService } from './riegoService.js';
+import {
+  PREFIJO_ALERTA_PERDIDA_COM,
+  crearAlertaDesconexionDedup,
+  getUltimoHeartbeatPorDispo,
+  marcarEstadoConexionDispo,
+  resolverTipalDesconexionId,
+} from './sensoresService.js';
+
+const LIMITE_INACTIVIDAD_SENSOR_MS = 2 * 60 * 1000; // 120.000 ms (2 minutos para demo)
 
 /**
  * Rollup diario de telemetría y Purga TTL (Módulo 7: Monitoreo y Almacenamiento).
@@ -372,6 +381,105 @@ export const iniciarCronCierreDiario = () => {
   console.log('[CRON] Programado Cierre Diario automático (Email + Telegram) a las 23:59.');
 };
 
+let watchdogEnEjecucion = false;
+
+/**
+ * Watchdog de comunicación IoT (umbral > 2 minutos = 120.000 ms).
+ * Detecta sensores activos en TT_DISPO cuya última lectura/heartbeat supere los 2 min,
+ * registra una alerta deduplicada en TT_ALERT y marca el dispositivo como Desconectado.
+ */
+export async function verificarSensoresInactivos(): Promise<{ revisados: number; alertasCreadas: number }> {
+  if (watchdogEnEjecucion) return { revisados: 0, alertasCreadas: 0 };
+  watchdogEnEjecucion = true;
+
+  const ahora = new Date();
+  const ahoraMs = ahora.getTime();
+  let revisados = 0;
+  let alertasCreadas = 0;
+
+  try {
+    const sensores = await prisma.tt_dispo.findMany({
+      where: {
+        deletedAt: null,
+        dispo_et: { notIn: ['Mantenimiento', 'En Falla', 'Inactivo'] },
+        OR: [
+          { tm_tipod: { tipod_nm: { contains: 'Sensor', mode: 'insensitive' } } },
+          { tt_lectu: { some: {} } },
+        ],
+      },
+      include: {
+        tm_cante: { select: { cante_nm: true } },
+        tt_lectu: {
+          orderBy: { lectu_fh: 'desc' },
+          take: 1,
+          select: { lectu_fh: true },
+        },
+        tt_logco: {
+          where: { logco_ev: 'online' },
+          orderBy: { logco_fh: 'desc' },
+          take: 1,
+          select: { logco_fh: true },
+        },
+      },
+    });
+
+    revisados = sensores.length;
+    if (revisados === 0) return { revisados, alertasCreadas };
+
+    let tipalIdCache: number | null = null;
+
+    for (const dispo of sensores) {
+      const ultimaLecturaMs = dispo.tt_lectu[0]?.lectu_fh
+        ? new Date(dispo.tt_lectu[0].lectu_fh).getTime()
+        : 0;
+      const ultimoOnlineMs = dispo.tt_logco[0]?.logco_fh
+        ? new Date(dispo.tt_logco[0].logco_fh).getTime()
+        : 0;
+      const ultimoHeartbeatMemMs = getUltimoHeartbeatPorDispo(dispo.dispo_id) ?? 0;
+
+      const ultimaActividadMs = Math.max(ultimaLecturaMs, ultimoOnlineMs, ultimoHeartbeatMemMs);
+      if (ultimaActividadMs === 0) continue;
+
+      const inactividadMs = ahoraMs - ultimaActividadMs;
+      if (inactividadMs <= LIMITE_INACTIVIDAD_SENSOR_MS) continue;
+
+      if (tipalIdCache === null) {
+        tipalIdCache = await resolverTipalDesconexionId();
+      }
+
+      const nombreBase = dispo.dispo_tg ? `${dispo.dispo_tg} (${dispo.dispo_id})` : dispo.dispo_id;
+      const sectorTxt = dispo.tm_cante?.cante_nm
+        ? ` en ${dispo.tm_cante.cante_nm}`
+        : dispo.cante_id
+          ? ` en Cantero ${dispo.cante_id}`
+          : '';
+      const minutosInactivo = Math.floor(inactividadMs / 60000);
+
+      const creada = await crearAlertaDesconexionDedup({
+        dispoId: dispo.dispo_id,
+        tipalId: tipalIdCache,
+        prefijo: PREFIJO_ALERTA_PERDIDA_COM,
+        mensaje: `${PREFIJO_ALERTA_PERDIDA_COM}: ${nombreBase}${sectorTxt} (${minutosInactivo} min sin reportar).`,
+        fecha: ahora,
+        detalleTelegram: `<b>${nombreBase}</b>${sectorTxt}\nSin telemetría ni heartbeat desde hace ${minutosInactivo} min (> 2 min).`,
+      });
+      if (creada) alertasCreadas++;
+
+      await marcarEstadoConexionDispo(dispo.dispo_id, dispo.dispo_et, 'Desconectado', 'offline', ahora);
+    }
+
+    if (alertasCreadas > 0) {
+      console.warn(`[WATCHDOG-IOT] ${alertasCreadas} alerta(s) de pérdida de comunicación creada(s).`);
+    }
+  } catch (error) {
+    console.error('Error en el watchdog de sensores inactivos (> 2 min):', error);
+  } finally {
+    watchdogEnEjecucion = false;
+  }
+
+  return { revisados, alertasCreadas };
+}
+
 export const startCronJobs = () => {
   // ─── Tarea de Rollup de Telemetría y Purga TTL (Todos los días a las 23:59) ───
   cron.schedule('59 23 * * *', async () => {
@@ -474,12 +582,16 @@ export const startCronJobs = () => {
   // Ejecutar inmediatamente al iniciar el servidor
   processScheduledMaintenance();
   runMotorAlertas();
+  verificarSensoresInactivos().catch(() => {});
   RiegoService.sincronizarValvulasVencidas().catch(() => {});
   RiegoService.verificarProgramasRiego().catch(() => {});
 
   // Y luego periódicamente
   setInterval(processScheduledMaintenance, 3600 * 1000);
   setInterval(runMotorAlertas, 60 * 1000);
+  setInterval(() => {
+    verificarSensoresInactivos().catch(() => {});
+  }, 60 * 1000); // Watchdog pérdida de comunicación (> 2 min) cada 60s
   setInterval(() => {
     RiegoService.sincronizarValvulasVencidas().catch(() => {});
   }, 10 * 1000); // Sincronizar válvulas vencidas cada 10s
@@ -489,6 +601,7 @@ export const startCronJobs = () => {
 
   console.log("Motor cron de mantenimientos inicializado.");
   console.log("Motor de evaluación de alertas hídricas/térmicas inicializado (cada 60s).");
+  console.log("Watchdog de pérdida de comunicación IoT inicializado (umbral 2 min, cada 60s).");
   console.log("Motor de sincronización de válvulas y programas de riego inicializado (cada 10s/30s).");
 };
 

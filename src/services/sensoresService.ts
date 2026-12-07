@@ -3,7 +3,14 @@ import { evaluarAlertas } from './alertService.js';
 import { notificarCriticos } from './telegramService.js';
 
 let ultimaEvaluacionAlertasMs = 0;
-const PREFIJO_ALERTA_DESCONEXION = 'Sensor de Humedad Desconectado';
+export const ESTADOS_ALERTA_ABIERTOS = ['activa', 'atendida', 'Pendiente', 'En revisión'];
+export const PREFIJO_ALERTA_DESCONEXION = 'Sensor de Humedad Desconectado';
+export const PREFIJO_ALERTA_PERDIDA_COM = 'Sensor Desconectado - Pérdida de comunicación';
+const ultimoHeartbeatPorDispo = new Map<string, number>();
+
+export function getUltimoHeartbeatPorDispo(dispoId: string): number | undefined {
+  return ultimoHeartbeatPorDispo.get(dispoId);
+}
 
 export async function obtenerNivelTanque() {
   const params = await prisma.tp_param.findMany({
@@ -130,7 +137,7 @@ function getSanitizedDbInfo(): string {
   }
 }
 
-async function resolverTipalDesconexionId(): Promise<number> {
+export async function resolverTipalDesconexionId(): Promise<number> {
   const crit = await prisma.tm_tipal.findFirst({
     where: {
       OR: [
@@ -143,6 +150,76 @@ async function resolverTipalDesconexionId(): Promise<number> {
     orderBy: { tipal_id: 'asc' },
   });
   return crit?.tipal_id ?? 1;
+}
+
+export async function marcarEstadoConexionDispo(
+  dispoId: string,
+  estadoActual: string | null | undefined,
+  nuevoEstado: 'Desconectado' | 'Operativo',
+  eventoLogco: 'offline' | 'online',
+  fecha: Date,
+): Promise<void> {
+  if (estadoActual === nuevoEstado) return;
+  await prisma.$transaction([
+    prisma.tt_dispo.update({
+      where: { dispo_id: dispoId },
+      data: { dispo_et: nuevoEstado },
+    }),
+    prisma.tt_logco.create({
+      data: { dispo_id: dispoId, logco_ev: eventoLogco, logco_fh: fecha },
+    }),
+  ]);
+}
+
+export async function crearAlertaDesconexionDedup(params: {
+  dispoId: string;
+  tipalId: number;
+  prefijo: string;
+  mensaje: string;
+  fecha: Date;
+  detalleTelegram?: string;
+}): Promise<boolean> {
+  const alertaExistente = await prisma.tt_alert.findFirst({
+    where: {
+      dispo_id: params.dispoId,
+      alert_ea: { in: ESTADOS_ALERTA_ABIERTOS },
+      alert_ti: { startsWith: params.prefijo },
+    },
+    select: { alert_id: true },
+  });
+
+  if (alertaExistente) return false;
+
+  const mensajeAcotado = params.mensaje.slice(0, 255);
+  await prisma.tt_alert.create({
+    data: {
+      dispo_id: params.dispoId,
+      tipal_id: params.tipalId,
+      alert_ti: mensajeAcotado,
+      alert_fd: params.fecha,
+      alert_ea: 'activa',
+    },
+  });
+
+  console.warn(`[ALERTAS][DESCONEXIÓN] Nueva alerta registrada en TT_ALERT -> ${mensajeAcotado}`);
+  notificarCriticos(params.prefijo, params.detalleTelegram || mensajeAcotado);
+  return true;
+}
+
+export async function resolverAlertasDesconexion(
+  dispoId: string,
+  prefijos: string[],
+): Promise<number> {
+  if (prefijos.length === 0) return 0;
+  const result = await prisma.tt_alert.updateMany({
+    where: {
+      dispo_id: dispoId,
+      alert_ea: { in: ESTADOS_ALERTA_ABIERTOS },
+      OR: prefijos.map((prefijo) => ({ alert_ti: { startsWith: prefijo } })),
+    },
+    data: { alert_ea: 'resuelta' },
+  });
+  return result.count;
 }
 
 export async function insertarLecturas(lecturas: any[]) {
@@ -195,6 +272,9 @@ export async function insertarLecturas(lecturas: any[]) {
         continue;
       }
 
+      // Registrar heartbeat de comunicación viva (cubre incluso centinelas -1 sin escribir en TT_LECTU)
+      ultimoHeartbeatPorDispo.set(dispoId, timestampActual.getTime());
+
       if (esCentinelaDesconexion) {
         // Centinela de desconexión (-1): NUNCA guardar en TT_LECTU ni disparar riego de emergencia
         disposDesconectados.add(dispoId);
@@ -218,82 +298,46 @@ export async function insertarLecturas(lecturas: any[]) {
         const dispo = mapaDispos.get(dispoId);
         if (!dispo) continue;
 
-        // Evitar duplicar alertas activas/no resueltas para este dispositivo en ciclos Heartbeat/Delta
-        const alertaExistente = await prisma.tt_alert.findFirst({
-          where: {
-            dispo_id: dispoId,
-            alert_ea: { in: ['activa', 'atendida', 'Pendiente', 'En revisión'] },
-            alert_ti: { startsWith: PREFIJO_ALERTA_DESCONEXION },
-          },
-          select: { alert_id: true },
+        // Llegó trama del ESP32 con centinela -1: hay comunicación viva, solo sonda desconectada
+        await resolverAlertasDesconexion(dispoId, [PREFIJO_ALERTA_PERDIDA_COM]);
+
+        const nombreBase = dispo.dispo_tg ? `${dispo.dispo_tg} (${dispo.dispo_id})` : dispo.dispo_id;
+        const sectorTxt = dispo.tm_cante?.cante_nm
+          ? ` en ${dispo.tm_cante.cante_nm}`
+          : dispo.cante_id
+            ? ` en Cantero ${dispo.cante_id}`
+            : '';
+
+        const creada = await crearAlertaDesconexionDedup({
+          dispoId,
+          tipalId: tipalDesconexionId,
+          prefijo: PREFIJO_ALERTA_DESCONEXION,
+          mensaje: `${PREFIJO_ALERTA_DESCONEXION}: ${nombreBase}${sectorTxt}. Sin señal válida en sonda (RAW < 1000).`,
+          fecha: timestampActual,
+          detalleTelegram: `<b>${nombreBase}</b>${sectorTxt}\nLectura física interrumpida (RAW < 1000). Riego de emergencia bloqueado.`,
         });
+        if (creada) alertasCreadas++;
 
-        if (!alertaExistente) {
-          const nombreBase = dispo.dispo_tg ? `${dispo.dispo_tg} (${dispo.dispo_id})` : dispo.dispo_id;
-          const sectorTxt = dispo.tm_cante?.cante_nm
-            ? ` en ${dispo.tm_cante.cante_nm}`
-            : dispo.cante_id
-              ? ` en Cantero ${dispo.cante_id}`
-              : '';
-          const mensaje = `${PREFIJO_ALERTA_DESCONEXION}: ${nombreBase}${sectorTxt}. Sin señal válida en sonda (RAW 4095/0).`.slice(0, 255);
-
-          await prisma.tt_alert.create({
-            data: {
-              dispo_id: dispoId,
-              tipal_id: tipalDesconexionId,
-              alert_ti: mensaje,
-              alert_fd: timestampActual,
-              alert_ea: 'activa',
-            },
-          });
-          alertasCreadas++;
-          console.warn(`[ALERTAS][DESCONEXIÓN] Nueva alerta registrada en TT_ALERT -> ${mensaje}`);
-
-          notificarCriticos(
-            PREFIJO_ALERTA_DESCONEXION,
-            `<b>${nombreBase}</b>${sectorTxt}\nLectura física interrumpida (RAW 4095 / 0). Riego de emergencia bloqueado.`,
-          );
-        }
-
-        if (dispo.dispo_et !== 'Desconectado') {
-          await prisma.$transaction([
-            prisma.tt_dispo.update({
-              where: { dispo_id: dispoId },
-              data: { dispo_et: 'Desconectado' },
-            }),
-            prisma.tt_logco.create({
-              data: { dispo_id: dispoId, logco_ev: 'offline', logco_fh: timestampActual },
-            }),
-          ]);
-        }
+        await marcarEstadoConexionDispo(dispoId, dispo.dispo_et, 'Desconectado', 'offline', timestampActual);
       }
     }
 
-    // 2. Si un sensor que estaba desconectado vuelve a enviar lectura válida, restaurarlo y resolver alerta
+    // 2. Si un dispositivo vuelve a enviar lectura válida, restaurarlo y resolver alertas de desconexión/pérdida de comunicación
     for (const dispoId of disposReconectados) {
       const dispo = mapaDispos.get(dispoId);
       if (!dispo) continue;
 
-      if (dispo.dispo_et === 'Desconectado') {
-        await prisma.$transaction([
-          prisma.tt_dispo.update({
-            where: { dispo_id: dispoId },
-            data: { dispo_et: 'Operativo' },
-          }),
-          prisma.tt_logco.create({
-            data: { dispo_id: dispoId, logco_ev: 'online', logco_fh: timestampActual },
-          }),
-        ]);
+      if (dispo.dispo_et === 'Desconectado' || dispo.dispo_et === 'Inactivo') {
+        await marcarEstadoConexionDispo(dispoId, dispo.dispo_et, 'Operativo', 'online', timestampActual);
       }
 
-      await prisma.tt_alert.updateMany({
-        where: {
-          dispo_id: dispoId,
-          alert_ea: { in: ['activa', 'atendida', 'Pendiente', 'En revisión'] },
-          alert_ti: { startsWith: PREFIJO_ALERTA_DESCONEXION },
-        },
-        data: { alert_ea: 'resuelta' },
-      });
+      const resueltas = await resolverAlertasDesconexion(dispoId, [
+        PREFIJO_ALERTA_DESCONEXION,
+        PREFIJO_ALERTA_PERDIDA_COM,
+      ]);
+      if (resueltas > 0) {
+        console.log(`[ALERTAS][AUTOCIERRE] ${resueltas} alerta(s) resuelta(s) para ${dispoId} tras recibir telemetría válida.`);
+      }
     }
 
     // 3. Persistir únicamente las lecturas válidas reales en TT_LECTU
