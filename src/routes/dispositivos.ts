@@ -314,45 +314,73 @@ router.get('/:id/lecturas', async (req, res) => {
   }
 });
 
-router.post('/', checkRole(['Administrador', 'Supervisor']), async (req, res) => {
+router.post('/', checkRole(['Administrador', 'Ingeniero', 'Supervisor']), async (req, res) => {
   try {
-    const { tipoId, modelo, canteroId, invernaderoId, estado } = req.body;
-    if (!tipoId) return res.status(400).json({ error: 'Tipo requerido' });
-    
-    const invId = invernaderoId || 'INV-MAESTRO';
-
-    // Determinar prefijo
-    const tipod = await prisma.tm_tipod.findUnique({ where: { tipod_id: tipoId } });
-    let prefix = "D";
-    if (tipod) {
-      const nm = tipod.tipod_nm.toLowerCase();
-      if (nm.includes('valvula') || nm.includes('válvula')) prefix = "V";
-      else if (nm.includes('humedad')) prefix = "H";
-      else if (nm.includes('ambiente') || nm.includes('ambiental')) prefix = "AMB";
-      else if (nm.includes('controlador') || nm.includes('micro')) prefix = "CTRL";
-      else if (nm.includes('tanque') || nm.includes('nivel')) prefix = "TANK";
+    const { tipoId, modelo, canteroId, invernaderoId, estado, codigo, dispoId } = req.body;
+    const parsedTipoId = Number(tipoId);
+    if (!parsedTipoId || Number.isNaN(parsedTipoId)) {
+      return res.status(400).json({ error: 'Tipo de dispositivo válido requerido (TIPOD_ID)' });
     }
 
-    // Contar secuencial
-    const count = await prisma.tt_dispo.count({
-      where: {
-        inver_id: invId,
-        dispo_id: { startsWith: `${invId}-${prefix}` },
-        deletedAt: null
-      }
-    });
+    const invId = invernaderoId && String(invernaderoId).trim() !== '' ? String(invernaderoId).trim() : 'INV-MAESTRO';
+    const rawCante = canteroId !== undefined ? canteroId : req.body?.cante_id;
+    const canteId = rawCante !== null && rawCante !== undefined && String(rawCante).trim() !== ''
+      ? String(rawCante).trim()
+      : null;
 
-    const newId = `${invId}-${prefix}${count + 1}`;
+    // Validar tipo existente en TM_TIPOD
+    const tipod = await prisma.tm_tipod.findUnique({ where: { tipod_id: parsedTipoId } });
+    if (!tipod) {
+      return res.status(400).json({ error: `El tipo de dispositivo TIPOD_ID=${parsedTipoId} no existe.` });
+    }
+
+    // Si viene un cantero asignado, validar que exista (normalmente será null desde Crear Dispositivo)
+    if (canteId !== null) {
+      const canteroExiste = await prisma.tm_cante.findFirst({
+        where: { cante_id: canteId, deletedAt: null },
+        select: { cante_id: true },
+      });
+      if (!canteroExiste) {
+        return res.status(404).json({ error: `El cantero "${canteId}" no existe.` });
+      }
+    }
+
+    // Determinar prefijo automático
+    let prefix = "D";
+    const nm = tipod.tipod_nm.toLowerCase();
+    if (nm.includes('valvula') || nm.includes('válvula')) prefix = "V";
+    else if (nm.includes('humedad') || nm.includes('suelo')) prefix = "H";
+    else if (nm.includes('ambiente') || nm.includes('ambiental')) prefix = "AMB";
+    else if (nm.includes('controlador') || nm.includes('micro')) prefix = "CTRL";
+    else if (nm.includes('tanque') || nm.includes('nivel')) prefix = "TANK";
+
+    // Generar DISPO_ID evitando colisiones incluso si existen registros previos o eliminados lógicamente
+    let newId = (codigo || dispoId) ? String(codigo || dispoId).trim() : '';
+    if (!newId) {
+      const basePrefix = `${invId}-${prefix}`;
+      const existentes = await prisma.tt_dispo.findMany({
+        where: { dispo_id: { startsWith: basePrefix } },
+        select: { dispo_id: true },
+      });
+      let maxNum = 0;
+      for (const e of existentes) {
+        const suffix = e.dispo_id.slice(basePrefix.length);
+        const n = parseInt(suffix, 10);
+        if (!Number.isNaN(n) && n > maxNum) maxNum = n;
+      }
+      newId = `${basePrefix}${maxNum + 1}`;
+    }
 
     const createdDispo = await prisma.tt_dispo.create({
       data: {
         dispo_id: newId,
-        dispo_tg: modelo || null,
-        tipod_id: tipoId,
-        cante_id: canteroId || null,
+        dispo_tg: modelo ? String(modelo).trim() : null,
+        tipod_id: parsedTipoId,
+        cante_id: canteId,
         inver_id: invId,
         dispo_et: estado || 'Operativo'
-      }
+      },
+      include: { tm_tipod: true, tm_cante: true }
     });
 
     const warning = await verifyDeviceImpact(createdDispo, false, createdDispo.dispo_et || undefined);
@@ -361,13 +389,30 @@ router.post('/', checkRole(['Administrador', 'Supervisor']), async (req, res) =>
       data: {
         usuar_id: req.user.id,
         audit_ac: 'Alta de Hardware',
-        audit_ds: `Dispositivo ${newId} (Modelo: ${modelo || 'N/A'}) registrado y asignado. Cantero: ${canteroId || 'Ninguno'}`
+        audit_ds: `Dispositivo ${newId} (Tipo: ${tipod.tipod_nm}, Modelo: ${modelo || 'N/A'}) registrado en ${invId}. Cantero: ${canteId || 'Sin asignar (null)'}`
       }
     });
 
-    res.status(201).json({ id: newId });
+    res.status(201).json({
+      id: newId,
+      dispositivo: {
+        id: createdDispo.dispo_id,
+        tipo: createdDispo.tm_tipod?.tipod_nm,
+        tipoId: createdDispo.tipod_id,
+        modelo: createdDispo.dispo_tg,
+        asignacion: createdDispo.tm_cante?.cante_nm || 'Sin asignar',
+        canteroId: createdDispo.cante_id,
+        estado: createdDispo.dispo_et,
+        invernaderoId: createdDispo.inver_id,
+        simulado: createdDispo.dispo_sm,
+      },
+      warning,
+    });
   } catch (error: any) {
     console.error('Error al crear dispositivo:', error.message);
+    if (error?.code === 'P2002') {
+      return res.status(409).json({ error: 'Ya existe un dispositivo con ese identificador.' });
+    }
     res.status(500).json({ error: 'Error al crear dispositivo' });
   }
 });
@@ -456,9 +501,9 @@ router.put('/:id', checkRole(['Administrador', 'Ingeniero', 'Supervisor']), asyn
     const dispo = await prisma.tt_dispo.update({
       where: { dispo_id: req.params.id },
       data: {
-        tipod_id: tipoId !== undefined ? tipoId : undefined,
+        tipod_id: tipoId !== undefined ? Number(tipoId) : undefined,
         dispo_tg: modelo !== undefined ? modelo : undefined,
-        cante_id: canteroId || null,
+        cante_id: canteroId !== undefined ? (canteroId || null) : undefined,
         dispo_et: estado !== undefined ? estado : undefined,
         inver_id: invernaderoId !== undefined ? invernaderoId : undefined
       }

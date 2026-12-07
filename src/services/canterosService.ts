@@ -1,6 +1,37 @@
 import { prisma } from '../db/prismaClient.js';
 import { RiegoService } from './riegoService.js';
 
+/**
+ * Determina si un dispositivo registrado en TT_DISPO corresponde a un sensor
+ * de humedad de sustrato, basándose en su configuración en TT_DISPO/TM_TIPOD
+ * (independientemente de su estado operativo o de si tiene lecturas recientes).
+ */
+export function esSensorHumedadDispositivo(d: any): boolean {
+  if (!d) return false;
+  const tipodNm = String(d?.tm_tipod?.tipod_nm || '').toLowerCase();
+  const tg = String(d?.dispo_tg || '').toLowerCase();
+  const id = String(d?.dispo_id || '').toUpperCase();
+
+  // Cualquier dispositivo de tipo Sensor Humedad (tipod_id = 2 en seed estándar o nombre con humedad/suelo)
+  if (tipodNm.includes('humedad') || tipodNm.includes('suelo') || d?.tipod_id === 2) {
+    return true;
+  }
+
+  // Excluir explícitamente otros tipos conocidos si no coinciden por nombre de tipo
+  if (
+    tipodNm.includes('valv') ||
+    tipodNm.includes('válv') ||
+    tipodNm.includes('controlador') ||
+    tipodNm.includes('bomba') ||
+    tipodNm.includes('tanque')
+  ) {
+    return false;
+  }
+
+  // Respaldo para sensores de suelo con prefijo histórico -H1/-H2/-H3 o etiqueta explícita
+  return /-H\d+$/i.test(id) || tg.includes('suelo') || tg.includes('humedad');
+}
+
 export class CanterosService {
   static async getCanteros() {
     // Sincronizar automáticamente el estado de válvulas cuyos riegos ya concluyeron
@@ -66,11 +97,9 @@ export class CanterosService {
         tipo: d.tm_tipod?.tipod_nm || null,
         estado: d.dispo_et
       })),
-      tieneSensorHumedad: r.tt_dispo.some((d: any) =>
-        d.tm_tipod?.tipod_nm?.toLowerCase().includes('humedad')
-      ),
+      tieneSensorHumedad: r.tt_dispo.some((d: any) => esSensorHumedadDispositivo(d)),
       humedadActual: (() => {
-        const sensoresHum = r.tt_dispo.filter((d: any) => d.tm_tipod?.tipod_nm?.toLowerCase().includes('humedad'));
+        const sensoresHum = r.tt_dispo.filter((d: any) => esSensorHumedadDispositivo(d));
         let sum = 0, count = 0;
         for (const s of sensoresHum) {
           const l = s.tt_lectu?.[0];
@@ -88,7 +117,7 @@ export class CanterosService {
         return count > 0 ? Math.round((sum / count) * 100) / 100 : null;
       })(),
       lastUpdate: (() => {
-        const sensoresHum = r.tt_dispo.filter((d: any) => d.tm_tipod?.tipod_nm?.toLowerCase().includes('humedad'));
+        const sensoresHum = r.tt_dispo.filter((d: any) => esSensorHumedadDispositivo(d));
         let latest: Date | null = null;
         for (const s of sensoresHum) {
           const l = s.tt_lectu?.[0];
@@ -250,9 +279,7 @@ export class CanterosService {
 
     // 1. Detección de cultivo y sensores asignados
     const tieneCultivo = !!cantero.culti_id && !!cantero.tm_culti;
-    const sensoresHum = cantero.tt_dispo.filter((d: any) =>
-      d.tm_tipod?.tipod_nm?.toLowerCase().includes('humedad')
-    );
+    const sensoresHum = cantero.tt_dispo.filter((d: any) => esSensorHumedadDispositivo(d));
     const tieneSensores = sensoresHum.length > 0;
 
     let motivoSinMetricas: string | null = null;
