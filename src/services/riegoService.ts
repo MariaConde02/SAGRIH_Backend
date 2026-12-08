@@ -1,4 +1,9 @@
 import { prisma } from '../db/prismaClient.js';
+import {
+  consultarEstadoEsp32Invernadero,
+  verificarSensorHumedadCanteroVigente,
+  type ResultadoEstadoEsp32,
+} from './iotFailSafeService.js';
 
 const DAY_MAP: any = { L: 1, M: 2, X: 3, J: 4, V: 5, S: 6, D: 7 };
 const REV_DAY_MAP: any = { 1: 'L', 2: 'M', 3: 'X', 4: 'J', 5: 'V', 6: 'S', 7: 'D' };
@@ -483,6 +488,39 @@ export class RiegoService {
   static async ejecutarRiegoManual(userId: number, canteroId: string, duracion?: number, litros?: number) {
     try {
       const cId = typeof canteroId === 'object' && (canteroId as any)?.canteroId ? (canteroId as any).canteroId : String(canteroId);
+
+      // Evaluación informativa Fail-Safe (NUNCA bloquea el riego manual; solo deja constancia en TH_AUDIT)
+      let sinTelemetriaVigente = false;
+      const razonesOffline: string[] = [];
+      try {
+        const cantero = await prisma.tm_cante.findUnique({
+          where: { cante_id: cId },
+          select: { inver_id: true },
+        });
+        const [estadoEsp32, estadoSensor] = await Promise.all([
+          consultarEstadoEsp32Invernadero(cantero?.inver_id ?? null),
+          verificarSensorHumedadCanteroVigente(cId),
+        ]);
+
+        if (!estadoEsp32.esp32Online) {
+          sinTelemetriaVigente = true;
+          razonesOffline.push(
+            `ESP32 de ${estadoEsp32.invernaderoId ?? 'invernadero'} offline (${estadoEsp32.estado}, > 2 min sin heartbeat)`,
+          );
+        }
+        if (!estadoSensor.sensorConLecturaVigente) {
+          sinTelemetriaVigente = true;
+          razonesOffline.push(
+            `sensor de humedad en ${cId} sin lectura vigente (${estadoSensor.motivo ?? 'offline'})`,
+          );
+        }
+      } catch (errTelemetria: any) {
+        sinTelemetriaVigente = true;
+        razonesOffline.push(
+          `no se pudo verificar telemetría (${errTelemetria?.message || 'error de consulta'})`,
+        );
+      }
+
       return await prisma.$transaction(async (tx) => {
         const d = duracion !== undefined && duracion !== null ? Number(duracion) : 10;
         const ff = d > 0 ? new Date(Date.now() + d * 60000) : null;
@@ -525,18 +563,40 @@ export class RiegoService {
             data: { alert_ea: 'resuelta' }
           });
         }
-        
-        await tx.th_audit.create({
-          data: {
-            usuar_id: userId,
-            audit_ac: 'Apertura de válvula manual',
-            audit_ds: d > 0
-              ? `Apertura remota de válvula en Cantero ${cId}. Duración: ${d} min`
-              : `Apertura remota de válvula en Cantero ${cId}`
-          }
-        });
 
-        return { success: true, message: 'Riego ejecutado manualmente' };
+        const detalleDuracion = d > 0 ? `. Duración: ${d} min` : '';
+        if (sinTelemetriaVigente) {
+          const detalleForzado =
+            `Riego manual forzado ejecutado sin telemetría vigente (ESP32/sensor offline) en Cantero ${cId}${detalleDuracion}. ` +
+            `Estado detectado: ${razonesOffline.join(' | ')}`;
+          await tx.th_audit.create({
+            data: {
+              usuar_id: userId,
+              audit_ac: 'Riego manual forzado sin telemetría',
+              audit_ds: detalleForzado,
+            },
+          });
+          console.warn(`[FAIL-SAFE][MANUAL-OVERRIDE] ${detalleForzado}`);
+        } else {
+          await tx.th_audit.create({
+            data: {
+              usuar_id: userId,
+              audit_ac: 'Apertura de válvula manual',
+              audit_ds: d > 0
+                ? `Apertura remota de válvula en Cantero ${cId}. Duración: ${d} min`
+                : `Apertura remota de válvula en Cantero ${cId}`
+            }
+          });
+        }
+
+        return {
+          success: true,
+          message: 'Riego ejecutado manualmente',
+          sinTelemetriaVigente,
+          ...(sinTelemetriaVigente
+            ? { advertencia: 'Riego manual forzado ejecutado sin telemetría vigente (ESP32/sensor offline)' }
+            : {}),
+        };
       });
     } catch (error: any) {
       console.error('Service Error - ejecutarRiegoManual:', error);
@@ -631,10 +691,30 @@ export class RiegoService {
 
   /**
    * Inicia un riego de emergencia (activado por umbral hídrico crítico).
-   * Abre la válvula en TT_DISPO ('Abierta') y registra la ventana activa en TH_RIHRI.
+   * Política Fail-Safe: exige simultáneamente ESP32 ONLINE (<= 2 min) y sensor de humedad
+   * del cantero con lectura válida (!== -1, >= 0, < 2 min).
    */
   static async ejecutarRiegoEmergencia(canteroId: string, duracionMinutos: number = 10, litros?: number) {
     try {
+      const cantero = await prisma.tm_cante.findUnique({
+        where: { cante_id: canteroId },
+        select: { inver_id: true },
+      });
+      const [estadoEsp32, estadoSensor] = await Promise.all([
+        consultarEstadoEsp32Invernadero(cantero?.inver_id ?? null),
+        verificarSensorHumedadCanteroVigente(canteroId),
+      ]);
+
+      if (!estadoEsp32.esp32Online || !estadoSensor.sensorConLecturaVigente) {
+        const motivo = !estadoEsp32.esp32Online
+          ? `ESP32 OFFLINE (${estadoEsp32.estado}, > 2 min sin heartbeat)`
+          : `sensor de humedad sin telemetría válida (${estadoSensor.motivo})`;
+        console.warn(
+          `[FAIL-SAFE] Riego de emergencia bloqueado para Cantero ${canteroId} (Invernadero ${cantero?.inver_id ?? estadoEsp32.invernaderoId ?? 'GLOBAL'}): ${motivo}.`,
+        );
+        return null;
+      }
+
       return await prisma.$transaction(async (tx) => {
         const ff = new Date(Date.now() + duracionMinutos * 60000);
 
@@ -762,6 +842,8 @@ export class RiegoService {
         include: { tm_cante: true }
       });
 
+      const estadoEsp32PorInver = new Map<string, ResultadoEstadoEsp32>();
+
       for (const prog of programas) {
         if (!prog.progr_hi) continue;
         if (prog.tm_cante?.cante_modo_manual) continue; // Respetar Modo Manual del cantero
@@ -772,6 +854,22 @@ export class RiegoService {
         const mProg = prog.progr_hi.getUTCMinutes();
 
         if (hProg !== horaCaracasH || mProg !== horaCaracasM) continue;
+
+        // ── Política Fail-Safe (Regla 1): bloquear TT_PROGR si el ESP32 del invernadero está OFFLINE (> 2 min) ──
+        const inverId = prog.tm_cante?.inver_id ?? null;
+        const cacheKey = inverId ?? '__MAESTRO__';
+        let estadoEsp32 = estadoEsp32PorInver.get(cacheKey);
+        if (!estadoEsp32) {
+          estadoEsp32 = await consultarEstadoEsp32Invernadero(inverId);
+          estadoEsp32PorInver.set(cacheKey, estadoEsp32);
+        }
+
+        if (!estadoEsp32.esp32Online) {
+          console.warn(
+            `[FAIL-SAFE] Riego programado bloqueado — Programa TT_PROGR #${prog.progr_id} (Cantero ${prog.cante_id}, Invernadero ${inverId ?? estadoEsp32.invernaderoId ?? 'GLOBAL'}): ESP32 OFFLINE (${estadoEsp32.estado}, > 2 min sin heartbeat).`,
+          );
+          continue;
+        }
 
         const dosMinAtras = new Date(ahora.getTime() - 2 * 60 * 1000);
         const yaEjecutado = await prisma.th_rihri.findFirst({

@@ -20,6 +20,17 @@
 import { prisma } from '../db/prismaClient.js';
 import { notificarCriticos } from './telegramService.js';
 import { RiegoService } from './riegoService.js';
+import {
+  LIMITE_ONLINE_ESP32_MS,
+  consultarEstadoEsp32Invernadero,
+  verificarSensorHumedadCanteroVigente,
+  type ResultadoEstadoEsp32,
+} from './iotFailSafeService.js';
+import {
+  PREFIJO_ALERTA_DESCONEXION,
+  crearAlertaDesconexionDedup,
+  resolverTipalIdPorSeveridad,
+} from './sensoresService.js';
 
 let evaluacionEnCurso = false;
 
@@ -105,6 +116,7 @@ export async function evaluarAlertas(): Promise<ResumenAlertas> {
              c.INVER_ID  AS inver_id,
              COALESCE(c.CANTE_MODO_MANUAL, false) AS modo_manual,
              l.VALOR     AS valor,
+             l.LECTU_FH  AS lectu_fh,
              l.UMBRAL_MIN AS umbral_min,
              l.UMBRAL_MAX AS umbral_max
         FROM TT_DISPO d
@@ -113,11 +125,12 @@ export async function evaluarAlertas(): Promise<ResumenAlertas> {
         LEFT JOIN TM_CULTI cu ON cu.CULTI_ID = c.CULTI_ID
         JOIN LATERAL (
           SELECT x.LECTU_VL AS VALOR,
+                 x.LECTU_FH AS LECTU_FH,
                  COALESCE(c.CANTE_MI, cu.CULTI_MI) AS UMBRAL_MIN,
                  COALESCE(c.CANTE_MA, cu.CULTI_MA) AS UMBRAL_MAX
             FROM TT_LECTU x
            WHERE x.DISPO_ID = d.DISPO_ID
-             AND x.LECTU_FH >= NOW() - INTERVAL '5 minutes'
+             AND x.LECTU_FH >= NOW() - INTERVAL '2 minutes'
            ORDER BY x.LECTU_FH DESC
            LIMIT 1
         ) l ON true
@@ -134,11 +147,47 @@ export async function evaluarAlertas(): Promise<ResumenAlertas> {
       select: { inver_id: true },
     });
 
+    const estadoEsp32PorInver = new Map<string, ResultadoEstadoEsp32>();
+    let tipalDesconexionCache: number | null = null;
+
+    const asegurarAlertaDesconexion = async (dispoId: string, donde: string, motivo: string) => {
+      if (tipalDesconexionCache === null) {
+        tipalDesconexionCache = await resolverTipalIdPorSeveridad('critica');
+      }
+      const creada = await crearAlertaDesconexionDedup({
+        dispoId,
+        tipalId: tipalDesconexionCache,
+        prefijo: PREFIJO_ALERTA_DESCONEXION,
+        mensaje: `${PREFIJO_ALERTA_DESCONEXION} (${donde} · ${motivo}).`.slice(0, 255),
+        fecha: ahora,
+        notificarTelegram: false,
+      });
+      if (creada) resumen.creadas++;
+    };
+
     for (const h of hidricas) {
       const valor = Number(h.valor);
       const min = Number(h.umbral_min);
       const max = h.umbral_max != null ? Number(h.umbral_max) : null;
       const donde = `Cantero ${h.cante_id} · ${h.dispo_tg}`;
+      const lectuFecha = h.lectu_fh ? new Date(h.lectu_fh) : null;
+      const lectuAntiguedadMs =
+        lectuFecha && !Number.isNaN(lectuFecha.getTime())
+          ? Math.max(0, Date.now() - lectuFecha.getTime())
+          : Infinity;
+
+      // Fail-Safe: descartar lecturas centinela (-1 / negativas) o vencidas (>= 2 min)
+      if (!Number.isFinite(valor) || valor === -1 || valor < 0 || lectuAntiguedadMs >= LIMITE_ONLINE_ESP32_MS) {
+        const motivoLectura =
+          !Number.isFinite(valor) || valor === -1 || valor < 0
+            ? `lectura inválida (${valor})`
+            : `lectura vencida (${Math.floor(lectuAntiguedadMs / 1000)}s >= 120s)`;
+        console.warn(
+          `[FAIL-SAFE] Evaluación/riego de emergencia omitido en ${donde} (Invernadero ${h.inver_id ?? 'GLOBAL'}): ${motivoLectura}.`,
+        );
+        await asegurarAlertaDesconexion(h.dispo_id, donde, motivoLectura);
+        continue;
+      }
 
       let categoria: 'critica' | 'alta' | null = null;
       let prefijo = '';
@@ -180,19 +229,40 @@ export async function evaluarAlertas(): Promise<ResumenAlertas> {
           // no se adjunta botón de resolución (solo aplica a alertas de mantenimiento).
           notificarCriticos('Alerta hídrica crítica', `<b>${titulo}</b>\n${detalle}\n${fechaCorta()}`);
 
-          // Disparar riego de emergencia automático (TH_RIHRI + TT_DISPO) respetando E-STOP y Modo Manual
+          // Disparar riego de emergencia automático (TH_RIHRI + TT_DISPO) respetando E-STOP, Modo Manual y Fail-Safe IoT
           const bloqueadoPorEstop = Boolean(estopActivo && (!estopActivo.inver_id || estopActivo.inver_id === h.inver_id));
           if (h.cante_id && !h.modo_manual && !bloqueadoPorEstop) {
-            const riegoEnCurso = await prisma.th_rihri.findFirst({
-              where: {
-                cante_id: h.cante_id,
-                OR: [{ rihri_ff: null }, { rihri_ff: { gt: ahora } }],
-              },
-              select: { rihri_id: true },
-            });
-            if (!riegoEnCurso) {
-              await RiegoService.ejecutarRiegoEmergencia(h.cante_id, duracionEmergencia);
-              console.log(`[RIEGO-EMERGENCIA] Riego de emergencia iniciado en Cantero ${h.cante_id} (${duracionEmergencia} min) por humedad crítica (${valor.toFixed(1)}%).`);
+            const cacheKey = h.inver_id ?? '__MAESTRO__';
+            let estadoEsp32 = estadoEsp32PorInver.get(cacheKey);
+            if (!estadoEsp32) {
+              estadoEsp32 = await consultarEstadoEsp32Invernadero(h.inver_id ?? null);
+              estadoEsp32PorInver.set(cacheKey, estadoEsp32);
+            }
+
+            const estadoSensor = await verificarSensorHumedadCanteroVigente(h.cante_id);
+
+            if (!estadoEsp32.esp32Online || !estadoSensor.sensorConLecturaVigente) {
+              const motivoFailSafe = !estadoEsp32.esp32Online
+                ? `ESP32 OFFLINE (${estadoEsp32.estado}, > 2 min sin heartbeat)`
+                : `sensor de humedad de ${h.cante_id} sin telemetría válida (${estadoSensor.motivo})`;
+              console.warn(
+                `[FAIL-SAFE] Riego de emergencia bloqueado para Cantero ${h.cante_id} (Invernadero ${h.inver_id ?? estadoEsp32.invernaderoId ?? 'GLOBAL'}): ${motivoFailSafe}.`,
+              );
+              await asegurarAlertaDesconexion(h.dispo_id, donde, motivoFailSafe);
+            } else {
+              const riegoEnCurso = await prisma.th_rihri.findFirst({
+                where: {
+                  cante_id: h.cante_id,
+                  OR: [{ rihri_ff: null }, { rihri_ff: { gt: ahora } }],
+                },
+                select: { rihri_id: true },
+              });
+              if (!riegoEnCurso) {
+                const riegoIniciado = await RiegoService.ejecutarRiegoEmergencia(h.cante_id, duracionEmergencia);
+                if (riegoIniciado) {
+                  console.log(`[RIEGO-EMERGENCIA] Riego de emergencia iniciado en Cantero ${h.cante_id} (${duracionEmergencia} min) por humedad crítica (${valor.toFixed(1)}%).`);
+                }
+              }
             }
           }
         }
