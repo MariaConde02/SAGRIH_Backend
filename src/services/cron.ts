@@ -1,7 +1,7 @@
 import cron from 'node-cron';
 import { prisma } from '../db/prismaClient.js';
 import { evaluarAlertas } from './alertService.js';
-import { notificarCriticos, enviarMensajeTelegram } from './telegramService.js';
+import { notificarCriticos, notificarRolesTelegram, enviarMensajeTelegram } from './telegramService.js';
 import { enviarCorreoHTML, generarPlantillaCierreDiario } from './email.service.js';
 import { RiegoService } from './riegoService.js';
 import {
@@ -415,7 +415,14 @@ export async function verificarSensoresInactivos(): Promise<{ revisados: number;
         ],
       },
       include: {
-        tm_cante: { select: { cante_nm: true } },
+        tm_inver: { select: { inver_id: true, inver_nm: true } },
+        tm_cante: {
+          select: {
+            cante_nm: true,
+            inver_id: true,
+            tm_inver: { select: { inver_id: true, inver_nm: true } },
+          },
+        },
         tt_lectu: {
           orderBy: { lectu_fh: 'desc' },
           take: 1,
@@ -435,6 +442,8 @@ export async function verificarSensoresInactivos(): Promise<{ revisados: number;
 
     let tipalAdvertenciaCache: number | null = null;
     let tipalCriticaCache: number | null = null;
+    const telegramReconexPorInver = new Set<string>();
+    const telegramDesconPorInver = new Set<string>();
 
     for (const dispo of sensores) {
       const ultimaLecturaMs = dispo.tt_lectu[0]?.lectu_fh
@@ -452,6 +461,8 @@ export async function verificarSensoresInactivos(): Promise<{ revisados: number;
       if (inactividadMs <= LIMITE_RECONECTANDO_MS) continue;
 
       const { nombreBase, sectorTxt } = formatearContextoDispo(dispo);
+      const inverId = dispo.inver_id || dispo.tm_cante?.inver_id || 'GLOBAL';
+      const inverNombre = dispo.tm_inver?.inver_nm || dispo.tm_cante?.tm_inver?.inver_nm || inverId;
 
       // Consultar alertas abiertas de comunicación para evitar duplicados entre ambos tramos
       const alertasComAbiertas = await prisma.tt_alert.findMany({
@@ -483,7 +494,35 @@ export async function verificarSensoresInactivos(): Promise<{ revisados: number;
           fecha: ahora,
           notificarTelegram: false,
         });
-        if (creada) alertasCreadas++;
+        if (creada) {
+          alertasCreadas++;
+          // Despachar Telegram UNA sola vez por transición del invernadero cuando pasa a Reconectando (1 min)
+          if (!telegramReconexPorInver.has(inverId)) {
+            telegramReconexPorInver.add(inverId);
+            const yaNotificadoInver = await prisma.tt_alert.findFirst({
+              where: {
+                dispo_id: { not: dispo.dispo_id },
+                alert_ea: { in: ESTADOS_ALERTA_ABIERTOS },
+                alert_ti: { contains: PREFIJO_ALERTA_RECONECTANDO },
+                tt_dispo: {
+                  OR: [
+                    { inver_id: inverId },
+                    { tm_cante: { inver_id: inverId } },
+                  ],
+                },
+              },
+              select: { alert_id: true },
+            });
+            if (!yaNotificadoInver) {
+              notificarRolesTelegram(
+                ['Administrador', 'Ingeniero', 'Supervisor'],
+                '⚠️',
+                PREFIJO_ALERTA_RECONECTANDO,
+                `<b>${inverNombre}</b> · ${nombreBase}${sectorTxt}\nEl controlador ESP32 no reporta hace más de 1 minuto.`,
+              );
+            }
+          }
+        }
         continue;
       }
 
@@ -494,7 +533,7 @@ export async function verificarSensoresInactivos(): Promise<{ revisados: number;
 
       const minutosInactivo = Math.floor(inactividadMs / 60000);
       const mensajeCritico = `${PREFIJO_ALERTA_PERDIDA_COM}: ${nombreBase}${sectorTxt} (${minutosInactivo} min sin reportar).`.slice(0, 255);
-      const detalleTelegram = `<b>${nombreBase}</b>${sectorTxt}\nSin telemetría ni heartbeat desde hace ${minutosInactivo} min (> 2 min).`;
+      const detalleTelegram = `<b>${inverNombre}</b> · <b>${nombreBase}</b>${sectorTxt}\nSin telemetría ni heartbeat desde hace ${minutosInactivo} min (> 2 min).`;
 
       const alertaCriticaExistente = alertasComAbiertas.find((a) =>
         a.alert_ti?.includes(PREFIJO_ALERTA_PERDIDA_COM),
@@ -503,8 +542,8 @@ export async function verificarSensoresInactivos(): Promise<{ revisados: number;
         a.alert_ti?.includes(PREFIJO_ALERTA_RECONECTANDO),
       );
 
+      let debeNotificarCritica = false;
       if (alertaCriticaExistente) {
-        // Si hubiera alertas previas de Reconectando abiertas, resolverlas para mantener 0 duplicados
         if (alertasReconectando.length > 0) {
           await prisma.tt_alert.updateMany({
             where: { alert_id: { in: alertasReconectando.map((a) => a.alert_id) } },
@@ -512,7 +551,6 @@ export async function verificarSensoresInactivos(): Promise<{ revisados: number;
           });
         }
       } else if (alertasReconectando.length > 0) {
-        // Escalar la alerta amarilla de Reconectando existente a crítica roja en su mismo registro
         const [principal, ...duplicadas] = alertasReconectando;
         await prisma.tt_alert.update({
           where: { alert_id: principal.alert_id },
@@ -530,8 +568,8 @@ export async function verificarSensoresInactivos(): Promise<{ revisados: number;
           });
         }
         alertasCreadas++;
+        debeNotificarCritica = true;
         console.warn(`[WATCHDOG-IOT][ESCALADA] Alerta #${principal.alert_id} escalada a Crítica -> ${mensajeCritico}`);
-        notificarCriticos(PREFIJO_ALERTA_PERDIDA_COM, detalleTelegram);
       } else {
         const creada = await crearAlertaDesconexionDedup({
           dispoId: dispo.dispo_id,
@@ -539,9 +577,33 @@ export async function verificarSensoresInactivos(): Promise<{ revisados: number;
           prefijo: PREFIJO_ALERTA_PERDIDA_COM,
           mensaje: mensajeCritico,
           fecha: ahora,
-          detalleTelegram,
+          notificarTelegram: false,
         });
-        if (creada) alertasCreadas++;
+        if (creada) {
+          alertasCreadas++;
+          debeNotificarCritica = true;
+        }
+      }
+
+      if (debeNotificarCritica && !telegramDesconPorInver.has(inverId)) {
+        telegramDesconPorInver.add(inverId);
+        const yaCriticaInver = await prisma.tt_alert.findFirst({
+          where: {
+            dispo_id: { not: dispo.dispo_id },
+            alert_ea: { in: ESTADOS_ALERTA_ABIERTOS },
+            alert_ti: { contains: PREFIJO_ALERTA_PERDIDA_COM },
+            tt_dispo: {
+              OR: [
+                { inver_id: inverId },
+                { tm_cante: { inver_id: inverId } },
+              ],
+            },
+          },
+          select: { alert_id: true },
+        });
+        if (!yaCriticaInver) {
+          notificarCriticos(PREFIJO_ALERTA_PERDIDA_COM, detalleTelegram);
+        }
       }
 
       await marcarEstadoConexionDispo(dispo.dispo_id, dispo.dispo_et, 'Desconectado', 'offline', ahora);

@@ -429,24 +429,45 @@ export async function insertarLecturas(lecturas: any[]) {
 
 export async function obtenerRed() {
   const dispositivos = await prisma.tt_dispo.findMany({
+    where: { deletedAt: null },
     include: {
+      tm_tipod: { select: { tipod_nm: true } },
+      tm_cante: { select: { inver_id: true } },
+      tt_lectu: {
+        orderBy: { lectu_fh: 'desc' },
+        take: 1,
+        select: { lectu_fh: true },
+      },
       tt_logco: {
         orderBy: { logco_fh: 'desc' },
-        take: 1
-      }
+        take: 1,
+      },
     },
-    orderBy: { dispo_id: 'asc' }
+    orderBy: { dispo_id: 'asc' },
   });
 
-  const redDispositivos = dispositivos.map(r => ({
-    id: r.dispo_id,
-    nombre: r.dispo_tg || r.dispo_id,
-    estadoAsignado: r.dispo_et,
-    ultimoEvento: r.tt_logco.length > 0 ? r.tt_logco[0].logco_ev : 'desconocido',
-  }));
+  const redDispositivos = dispositivos.map((r) => {
+    const ultimaLecturaMs = r.tt_lectu[0]?.lectu_fh ? new Date(r.tt_lectu[0].lectu_fh).getTime() : 0;
+    const ultimoOnlineMs =
+      r.tt_logco[0]?.logco_ev === 'online' && r.tt_logco[0]?.logco_fh
+        ? new Date(r.tt_logco[0].logco_fh).getTime()
+        : 0;
+    const ultimoHeartbeatMemMs = getUltimoHeartbeatPorDispo(r.dispo_id) ?? 0;
+    const lastUpdateMs = Math.max(ultimaLecturaMs, ultimoOnlineMs, ultimoHeartbeatMemMs);
 
-  const online = redDispositivos.filter(d => d.ultimoEvento === 'online').length;
-  const offline = redDispositivos.filter(d => d.ultimoEvento === 'offline').length;
+    return {
+      id: r.dispo_id,
+      nombre: r.dispo_tg || r.dispo_id,
+      tipo: r.tm_tipod?.tipod_nm || null,
+      invernaderoId: r.inver_id || r.tm_cante?.inver_id || null,
+      estadoAsignado: r.dispo_et,
+      ultimoEvento: r.tt_logco.length > 0 ? r.tt_logco[0].logco_ev : 'desconocido',
+      lastUpdate: lastUpdateMs > 0 ? new Date(lastUpdateMs).toISOString() : null,
+    };
+  });
+
+  const online = redDispositivos.filter((d) => d.ultimoEvento === 'online').length;
+  const offline = redDispositivos.filter((d) => d.ultimoEvento === 'offline').length;
 
   return {
     total: redDispositivos.length,

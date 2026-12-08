@@ -10,21 +10,31 @@ router.get('/', async (_req, res) => {
     const alertas = await prisma.tt_alert.findMany({
       include: {
         tm_tipal: true,
-        tt_dispo: true
+        tt_dispo: {
+          include: {
+            tm_cante: { select: { inver_id: true, cante_nm: true } },
+            tm_inver: { select: { inver_id: true, inver_nm: true } },
+          },
+        },
       },
-      orderBy: { alert_fd: 'desc' },
-      take: 50
+      orderBy: [{ alert_fd: 'desc' }, { alert_id: 'desc' }],
+      take: 100,
     });
     
-    res.json(alertas.map(r => ({
-      id: r.alert_id,
-      tipo: r.tm_tipal?.tipal_nm || 'info',
-      titulo: r.alert_ti,
-      origen: r.tt_dispo?.dispo_tg || 'Sistema',
-      fecha: r.alert_fd,
-      estado: r.alert_ea,
-      icono: r.tm_tipal?.tipal_nm === 'crítica' ? 'alert-circle' : r.tm_tipal?.tipal_nm === 'media' ? 'alert-triangle' : 'info',
-    })));
+    res.json(alertas.map(r => {
+      const invernaderoId = r.tt_dispo?.inver_id || r.tt_dispo?.tm_cante?.inver_id || null;
+      return {
+        id: r.alert_id,
+        dispoId: r.dispo_id || null,
+        invernaderoId,
+        tipo: r.tm_tipal?.tipal_nm || 'info',
+        titulo: r.alert_ti,
+        origen: r.tt_dispo?.dispo_tg || r.dispo_id || 'Sistema',
+        fecha: r.alert_fd,
+        estado: r.alert_ea,
+        icono: r.tm_tipal?.tipal_nm === 'crítica' ? 'alert-circle' : r.tm_tipal?.tipal_nm === 'media' ? 'alert-triangle' : 'info',
+      };
+    }));
   } catch (error: any) {
     console.error('Error al listar alertas:', error.message);
     res.json([]);
