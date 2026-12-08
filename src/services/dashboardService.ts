@@ -63,12 +63,32 @@ export async function obtenerEficiencia() {
   }));
 }
 
-export async function obtenerConsumoHoy() {
-  const result = await prisma.$queryRaw<any[]>`
-    SELECT COALESCE(SUM(RIHRI_VL), 0) as litros
-    FROM TH_RIHRI
-    WHERE DATE(RIHRI_FI) = CURRENT_DATE
-  `;
+function obtenerRangoHoyVenezuela(): { inicioDia: Date; finDia: Date } {
+  const hoyVzla = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Caracas',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+  const [year, month, day] = hoyVzla.split('-').map(Number);
+  // America/Caracas es UTC-4 fijo: 00:00 VET = 04:00 UTC del mismo día calendario
+  const inicioDia = new Date(Date.UTC(year, month - 1, day, 4, 0, 0, 0));
+  const finDia = new Date(Date.UTC(year, month - 1, day + 1, 3, 59, 59, 999));
+  return { inicioDia, finDia };
+}
 
-  return { litros: result[0]?.litros ? parseFloat(result[0].litros) : 0 };
+export async function obtenerConsumoHoy(invernaderoId?: string) {
+  const { inicioDia, finDia } = obtenerRangoHoyVenezuela();
+  const agg = await prisma.th_rihri.aggregate({
+    _sum: { rihri_vl: true },
+    where: {
+      rihri_fi: { gte: inicioDia, lte: finDia },
+      ...(invernaderoId
+        ? { tm_cante: { is: { inver_id: invernaderoId } } }
+        : {}),
+    },
+  });
+
+  const litros = Number(agg._sum?.rihri_vl || 0);
+  return { litros: Math.round(litros * 100) / 100 };
 }

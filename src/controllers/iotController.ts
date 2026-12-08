@@ -7,6 +7,7 @@ import { prisma } from '../db/prismaClient.js';
  * del invernadero activo sin filtrar por ventana de vigencia de 2 minutos.
  */
 export async function obtenerEstadoIot(req: Request, res: Response) {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const rawInverId = req.query?.invernaderoId ?? req.query?.inver_id;
     let targetInverId = typeof rawInverId === 'string' && rawInverId.trim().length > 0

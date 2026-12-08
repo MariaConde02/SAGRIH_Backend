@@ -32,7 +32,11 @@ export async function obtenerEficiencia(req, res) {
 
 export async function obtenerConsumoHoy(req, res) {
   try {
-    const result = await dashboardService.obtenerConsumoHoy();
+    const rawInver = req.query?.invernaderoId ?? req.query?.inver_id;
+    const invernaderoId = typeof rawInver === 'string' && rawInver.trim().length > 0
+      ? rawInver.trim()
+      : undefined;
+    const result = await dashboardService.obtenerConsumoHoy(invernaderoId);
     res.json(result);
   } catch (error) {
     console.error('Error al obtener consumo de hoy:', error);
