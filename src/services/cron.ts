@@ -4,6 +4,7 @@ import { evaluarAlertas } from './alertService.js';
 import { notificarCriticos, notificarRolesTelegram, enviarMensajeTelegram } from './telegramService.js';
 import { enviarCorreoHTML, generarPlantillaCierreDiario } from './email.service.js';
 import { RiegoService } from './riegoService.js';
+import { consultarEstadoEsp32Invernadero } from './iotFailSafeService.js';
 import {
   ESTADOS_ALERTA_ABIERTOS,
   PREFIJO_ALERTA_PERDIDA_COM,
@@ -19,6 +20,8 @@ import {
 
 const LIMITE_RECONECTANDO_MS = UMBRAL_RECONECTANDO_MS; // 60.000 ms (1 minuto)
 const LIMITE_INACTIVIDAD_SENSOR_MS = VENTANA_VIGENCIA_TELEMETRIA_MS; // 120.000 ms (2 minutos)
+export const MENSAJE_ALERTA_RIEGO_CANCELADO_FAILSAFE =
+  'Ciclo de riego cancelado: Se perdió la conexión con el controlador del invernadero. Verifique el estado de las válvulas físicas.';
 
 /**
  * Rollup diario de telemetría y Purga TTL (Módulo 7: Monitoreo y Almacenamiento).
@@ -390,6 +393,164 @@ export const iniciarCronCierreDiario = () => {
 let watchdogEnEjecucion = false;
 
 /**
+ * Fail-Safe Activo: cancela lógicamente cualquier ciclo de riego en curso en TH_RIHRI
+ * (RIHRI_FF = null o RIHRI_FF > ahora) del invernadero cuyo ESP32 superó los 2 minutos
+ * sin conexión, asentando volumen proporcional, restableciendo actuadores en TT_DISPO,
+ * creando la alerta en TT_ALERT y notificando por Telegram.
+ */
+async function cancelarRiegosActivosPorDesconexionEsp32(params: {
+  inverId: string;
+  inverNombre: string;
+  fallbackDispoId: string;
+  tipalCriticaId: number;
+  ahora: Date;
+}): Promise<number> {
+  const { inverId, inverNombre, fallbackDispoId, tipalCriticaId, ahora } = params;
+  const targetInverId = inverId !== 'GLOBAL' ? inverId : null;
+
+  const estadoEsp32 = await consultarEstadoEsp32Invernadero(targetInverId);
+  if (estadoEsp32.esp32Online) {
+    return 0; // El controlador ESP32 del invernadero sigue reportando (<= 2 min)
+  }
+
+  const riegosActivos = await prisma.th_rihri.findMany({
+    where: {
+      OR: [{ rihri_ff: null }, { rihri_ff: { gt: ahora } }],
+      ...(targetInverId ? { tm_cante: { is: { inver_id: targetInverId } } } : {}),
+    },
+    include: {
+      tm_cante: {
+        select: {
+          cante_id: true,
+          cante_nm: true,
+          inver_id: true,
+          tm_inver: { select: { inver_nm: true } },
+        },
+      },
+    },
+  });
+
+  if (riegosActivos.length === 0) {
+    return 0;
+  }
+
+  const pCaudal = await prisma.tp_param.findUnique({ where: { param_cl: 'RIEGO_CAUDAL_NOMINAL' } });
+  const caudalParsed = parseFloat(pCaudal?.param_vl || '1.2');
+  const caudalNominalLMin = Number.isFinite(caudalParsed) && caudalParsed > 0 ? caudalParsed : 1.2;
+
+  let cancelados = 0;
+
+  for (const riego of riegosActivos) {
+    const inicioMs = riego.rihri_fi ? new Date(riego.rihri_fi).getTime() : ahora.getTime();
+    const duracionMin = Math.max(0, (ahora.getTime() - inicioMs) / 60000);
+    const litrosEstimados = Math.round(duracionMin * caudalNominalLMin * 100) / 100;
+
+    // Resolver electroválvula o dispositivo asociado al cantero para vincular la alerta en TT_ALERT
+    const valvulaCantero = await prisma.tt_dispo.findFirst({
+      where: {
+        cante_id: riego.cante_id,
+        deletedAt: null,
+        OR: [
+          { tm_tipod: { tipod_nm: { contains: 'lvula', mode: 'insensitive' } } },
+          { tipod_id: 4 },
+        ],
+      },
+      select: { dispo_id: true },
+    });
+    const dispoCantero =
+      valvulaCantero ??
+      (await prisma.tt_dispo.findFirst({
+        where: { cante_id: riego.cante_id, deletedAt: null },
+        select: { dispo_id: true },
+      }));
+    const dispoAlertaId = dispoCantero?.dispo_id ?? fallbackDispoId;
+
+    await prisma.$transaction(async (tx) => {
+      // a) Cierre lógico en TH_RIHRI con RIHRI_FF actual y volumen proporcional
+      await tx.th_rihri.update({
+        where: { rihri_id: riego.rihri_id },
+        data: {
+          rihri_ff: ahora,
+          rihri_vl: litrosEstimados,
+        },
+      });
+
+      // b) Restablecer electroválvula(s) del cantero en TT_DISPO a 'Operativo'
+      await tx.tt_dispo.updateMany({
+        where: {
+          cante_id: riego.cante_id,
+          OR: [
+            { tm_tipod: { tipod_nm: { contains: 'lvula', mode: 'insensitive' } } },
+            { tipod_id: 4 },
+          ],
+        },
+        data: { dispo_et: 'Operativo' },
+      });
+
+      // b2) Restablecer bomba(s) en TT_DISPO del invernadero si figuraban activas
+      await tx.tt_dispo.updateMany({
+        where: {
+          deletedAt: null,
+          tm_tipod: { tipod_nm: { contains: 'bomba', mode: 'insensitive' } },
+          dispo_et: { in: ['Abierta', 'Encendida', 'Regando', 'Activa'] },
+          ...(targetInverId
+            ? { OR: [{ inver_id: targetInverId }, { tm_cante: { is: { inver_id: targetInverId } } }] }
+            : {}),
+        },
+        data: { dispo_et: 'Operativo' },
+      });
+
+      // c) Registrar alerta en TT_ALERT con el mensaje exacto requerido
+      await tx.tt_alert.create({
+        data: {
+          dispo_id: dispoAlertaId,
+          tipal_id: tipalCriticaId,
+          alert_ti: MENSAJE_ALERTA_RIEGO_CANCELADO_FAILSAFE,
+          alert_fd: ahora,
+          alert_ea: 'activa',
+        },
+      });
+    });
+
+    cancelados++;
+    const inverLabel = riego.tm_cante?.tm_inver?.inver_nm || inverNombre || inverId;
+    const canteLabel = riego.tm_cante?.cante_nm || riego.cante_id;
+    console.warn(
+      `[FAIL-SAFE][ACTIVO] Riego TH_RIHRI #${riego.rihri_id} cancelado en Cantero ${riego.cante_id} (${inverLabel}) por desconexión ESP32 > 2 min | Duración: ${duracionMin.toFixed(1)} min | Volumen estimado: ${litrosEstimados} L`,
+    );
+
+    // d) Notificar por Telegram sin interrumpir el ciclo del watchdog
+    try {
+      notificarCriticos(
+        'Ciclo de riego cancelado (Fail-Safe)',
+        `${MENSAJE_ALERTA_RIEGO_CANCELADO_FAILSAFE}\n\n` +
+          `<b>Invernadero:</b> ${inverLabel}\n` +
+          `<b>Cantero:</b> ${canteLabel} (${riego.cante_id})\n` +
+          `<b>Duración hasta el corte:</b> ${duracionMin.toFixed(1)} min · <b>Volumen estimado:</b> ${litrosEstimados} L`,
+      );
+    } catch (tgErr: any) {
+      console.error(
+        `[FAIL-SAFE][TELEGRAM] Error enviando alerta de cancelación de riego #${riego.rihri_id}:`,
+        tgErr?.message || tgErr,
+      );
+    }
+  }
+
+  // Si no queda ningún otro riego activo en el sistema, asegurar BOMBA_ACTIVA = 'false' en TP_PARAM
+  const riegosRestantes = await prisma.th_rihri.count({
+    where: { OR: [{ rihri_ff: null }, { rihri_ff: { gt: ahora } }] },
+  });
+  if (riegosRestantes === 0) {
+    await prisma.tp_param.updateMany({
+      where: { param_cl: 'BOMBA_ACTIVA', param_vl: 'true' },
+      data: { param_vl: 'false', param_um: ahora },
+    });
+  }
+
+  return cancelados;
+}
+
+/**
  * Watchdog de comunicación IoT escalonado (1 min = Reconectando / 2 min = Desconectado).
  * - Tramo 1 (60.000 ms < inactividad <= 120.000 ms): genera alerta amarilla ("ESP32 en estado: Reconectando") sin duplicar.
  * - Tramo 2 (inactividad > 120.000 ms): escala la alerta abierta de Reconectando a crítica roja
@@ -444,6 +605,7 @@ export async function verificarSensoresInactivos(): Promise<{ revisados: number;
     let tipalCriticaCache: number | null = null;
     const telegramReconexPorInver = new Set<string>();
     const telegramDesconPorInver = new Set<string>();
+    const invernaderosDesconectadosTramo2 = new Map<string, { inverNombre: string; fallbackDispoId: string }>();
 
     for (const dispo of sensores) {
       const ultimaLecturaMs = dispo.tt_lectu[0]?.lectu_fh
@@ -607,6 +769,28 @@ export async function verificarSensoresInactivos(): Promise<{ revisados: number;
       }
 
       await marcarEstadoConexionDispo(dispo.dispo_id, dispo.dispo_et, 'Desconectado', 'offline', ahora);
+
+      if (!invernaderosDesconectadosTramo2.has(inverId)) {
+        invernaderosDesconectadosTramo2.set(inverId, {
+          inverNombre,
+          fallbackDispoId: dispo.dispo_id,
+        });
+      }
+    }
+
+    // ── Fail-Safe Activo: cancelar riegos en curso en invernaderos cuyo ESP32 superó 2 min offline ──
+    for (const [inverId, ctx] of invernaderosDesconectadosTramo2.entries()) {
+      if (tipalCriticaCache === null) {
+        tipalCriticaCache = await resolverTipalIdPorSeveridad('critica');
+      }
+      const cancelados = await cancelarRiegosActivosPorDesconexionEsp32({
+        inverId,
+        inverNombre: ctx.inverNombre,
+        fallbackDispoId: ctx.fallbackDispoId,
+        tipalCriticaId: tipalCriticaCache,
+        ahora,
+      });
+      alertasCreadas += cancelados;
     }
 
     if (alertasCreadas > 0) {
