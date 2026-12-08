@@ -24,6 +24,7 @@ import simuladorRoutes from './routes/simulador.js';
 import auditoriaRoutes from './routes/auditoria.js';
 import papeleraRoutes from './routes/papelera.js';
 import reportesRoutes from './routes/reportes.js';
+import iotRoutes from './routes/iot.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { startCronJobs } from './services/cron.js';
 import { diagnosticarEntornoTelegram, escucharMensajesTelegram } from './services/telegramService.js';
@@ -107,6 +108,7 @@ app.use('/api/setup', setupRoutes);
 app.use('/api/auditoria', auditoriaRoutes);
 app.use('/api/papelera', papeleraRoutes);
 app.use('/api/reportes', reportesRoutes);
+app.use('/api/iot', iotRoutes);
 
 app.use(errorHandler);
 
