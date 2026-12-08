@@ -8,15 +8,36 @@ function timeToMinutes(t: string) {
   return h * 60 + m;
 }
 
+/**
+ * Límites exactos del día calendario en Venezuela (America/Caracas, UTC-4 fijo)
+ * expresados en UTC para evitar el reinicio prematuro a las 20:00 VET en servidores UTC.
+ */
+function obtenerRangoHoyVenezuela(): { inicioDia: Date; finDia: Date } {
+  const hoyVzla = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Caracas',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+  const [year, month, day] = hoyVzla.split('-').map(Number);
+  const inicioDia = new Date(Date.UTC(year, month - 1, day, 4, 0, 0, 0));
+  const finDia = new Date(Date.UTC(year, month - 1, day + 1, 3, 59, 59, 999));
+  return { inicioDia, finDia };
+}
+
 export class RiegoService {
   
-  static async getEstadisticas() {
+  static async getEstadisticas(invernaderoId?: string) {
     try {
-      const todayStart = new Date();
-      todayStart.setHours(0, 0, 0, 0);
+      const { inicioDia, finDia } = obtenerRangoHoyVenezuela();
 
       const riegosHoje = await prisma.th_rihri.findMany({
-        where: { rihri_fi: { gte: todayStart } }
+        where: {
+          rihri_fi: { gte: inicioDia, lte: finDia },
+          ...(invernaderoId
+            ? { tm_cante: { is: { inver_id: invernaderoId } } }
+            : {}),
+        },
       });
 
       let totalLitros = 0;
@@ -782,11 +803,10 @@ export class RiegoService {
 
   static async getMetricas() {
     try {
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
+      const { inicioDia, finDia } = obtenerRangoHoyVenezuela();
 
       const riegosHoy = await prisma.th_rihri.findMany({
-        where: { rihri_fi: { gte: today } }
+        where: { rihri_fi: { gte: inicioDia, lte: finDia } }
       });
 
       let consumidaTotal = 0;

@@ -10,7 +10,12 @@ router.use(authMiddleware);
 
 router.get('/estadisticas', async (req, res) => {
   try {
-    const data = await RiegoService.getEstadisticas();
+    const rawInverId = req.query?.invernaderoId;
+    const invernaderoId =
+      typeof rawInverId === 'string' && rawInverId.trim().length > 0
+        ? rawInverId.trim()
+        : undefined;
+    const data = await RiegoService.getEstadisticas(invernaderoId);
     res.json(data);
   } catch (error: any) {
     res.status(500).json({ error: error.message || 'Error al obtener estadísticas' });
