@@ -5,15 +5,20 @@ import { notificarCriticos, enviarMensajeTelegram } from './telegramService.js';
 import { enviarCorreoHTML, generarPlantillaCierreDiario } from './email.service.js';
 import { RiegoService } from './riegoService.js';
 import {
+  ESTADOS_ALERTA_ABIERTOS,
   PREFIJO_ALERTA_PERDIDA_COM,
+  PREFIJO_ALERTA_RECONECTANDO,
+  UMBRAL_RECONECTANDO_MS,
   VENTANA_VIGENCIA_TELEMETRIA_MS,
   crearAlertaDesconexionDedup,
+  formatearContextoDispo,
   getUltimoHeartbeatPorDispo,
   marcarEstadoConexionDispo,
-  resolverTipalDesconexionId,
+  resolverTipalIdPorSeveridad,
 } from './sensoresService.js';
 
-const LIMITE_INACTIVIDAD_SENSOR_MS = VENTANA_VIGENCIA_TELEMETRIA_MS; // 120.000 ms (2 minutos para demo)
+const LIMITE_RECONECTANDO_MS = UMBRAL_RECONECTANDO_MS; // 60.000 ms (1 minuto)
+const LIMITE_INACTIVIDAD_SENSOR_MS = VENTANA_VIGENCIA_TELEMETRIA_MS; // 120.000 ms (2 minutos)
 
 /**
  * Rollup diario de telemetría y Purga TTL (Módulo 7: Monitoreo y Almacenamiento).
@@ -385,9 +390,10 @@ export const iniciarCronCierreDiario = () => {
 let watchdogEnEjecucion = false;
 
 /**
- * Watchdog de comunicación IoT (umbral > 2 minutos = 120.000 ms).
- * Detecta sensores activos en TT_DISPO cuya última lectura/heartbeat supere los 2 min,
- * registra una alerta deduplicada en TT_ALERT y marca el dispositivo como Desconectado.
+ * Watchdog de comunicación IoT escalonado (1 min = Reconectando / 2 min = Desconectado).
+ * - Tramo 1 (60.000 ms < inactividad <= 120.000 ms): genera alerta amarilla ("ESP32 en estado: Reconectando") sin duplicar.
+ * - Tramo 2 (inactividad > 120.000 ms): escala la alerta abierta de Reconectando a crítica roja
+ *   ("Sensor Desconectado - Pérdida de comunicación") o la crea si no existía, y marca Desconectado en TT_DISPO.
  */
 export async function verificarSensoresInactivos(): Promise<{ revisados: number; alertasCreadas: number }> {
   if (watchdogEnEjecucion) return { revisados: 0, alertasCreadas: 0 };
@@ -427,7 +433,8 @@ export async function verificarSensoresInactivos(): Promise<{ revisados: number;
     revisados = sensores.length;
     if (revisados === 0) return { revisados, alertasCreadas };
 
-    let tipalIdCache: number | null = null;
+    let tipalAdvertenciaCache: number | null = null;
+    let tipalCriticaCache: number | null = null;
 
     for (const dispo of sensores) {
       const ultimaLecturaMs = dispo.tt_lectu[0]?.lectu_fh
@@ -442,38 +449,109 @@ export async function verificarSensoresInactivos(): Promise<{ revisados: number;
       if (ultimaActividadMs === 0) continue;
 
       const inactividadMs = ahoraMs - ultimaActividadMs;
-      if (inactividadMs <= LIMITE_INACTIVIDAD_SENSOR_MS) continue;
+      if (inactividadMs <= LIMITE_RECONECTANDO_MS) continue;
 
-      if (tipalIdCache === null) {
-        tipalIdCache = await resolverTipalDesconexionId();
+      const { nombreBase, sectorTxt } = formatearContextoDispo(dispo);
+
+      // Consultar alertas abiertas de comunicación para evitar duplicados entre ambos tramos
+      const alertasComAbiertas = await prisma.tt_alert.findMany({
+        where: {
+          dispo_id: dispo.dispo_id,
+          alert_ea: { in: ESTADOS_ALERTA_ABIERTOS },
+          OR: [
+            { alert_ti: { contains: PREFIJO_ALERTA_RECONECTANDO } },
+            { alert_ti: { contains: PREFIJO_ALERTA_PERDIDA_COM } },
+          ],
+        },
+        orderBy: { alert_id: 'desc' },
+        select: { alert_id: true, alert_ti: true },
+      });
+
+      // ── Tramo 1: 1 min < inactividad <= 2 min -> Advertencia amarilla ("ESP32 en estado: Reconectando") ──
+      if (inactividadMs <= LIMITE_INACTIVIDAD_SENSOR_MS) {
+        if (alertasComAbiertas.length > 0) continue;
+
+        if (tipalAdvertenciaCache === null) {
+          tipalAdvertenciaCache = await resolverTipalIdPorSeveridad('advertencia');
+        }
+
+        const creada = await crearAlertaDesconexionDedup({
+          dispoId: dispo.dispo_id,
+          tipalId: tipalAdvertenciaCache,
+          prefijo: PREFIJO_ALERTA_RECONECTANDO,
+          mensaje: `${PREFIJO_ALERTA_RECONECTANDO} (${nombreBase}${sectorTxt} · > 1 min sin reporte).`,
+          fecha: ahora,
+          notificarTelegram: false,
+        });
+        if (creada) alertasCreadas++;
+        continue;
       }
 
-      const nombreBase = dispo.dispo_tg ? `${dispo.dispo_tg} (${dispo.dispo_id})` : dispo.dispo_id;
-      const sectorTxt = dispo.tm_cante?.cante_nm
-        ? ` en ${dispo.tm_cante.cante_nm}`
-        : dispo.cante_id
-          ? ` en Cantero ${dispo.cante_id}`
-          : '';
-      const minutosInactivo = Math.floor(inactividadMs / 60000);
+      // ── Tramo 2: inactividad > 2 min -> Escalar a crítica roja ("Sensor Desconectado - Pérdida de comunicación") ──
+      if (tipalCriticaCache === null) {
+        tipalCriticaCache = await resolverTipalIdPorSeveridad('critica');
+      }
 
-      const creada = await crearAlertaDesconexionDedup({
-        dispoId: dispo.dispo_id,
-        tipalId: tipalIdCache,
-        prefijo: PREFIJO_ALERTA_PERDIDA_COM,
-        mensaje: `${PREFIJO_ALERTA_PERDIDA_COM}: ${nombreBase}${sectorTxt} (${minutosInactivo} min sin reportar).`,
-        fecha: ahora,
-        detalleTelegram: `<b>${nombreBase}</b>${sectorTxt}\nSin telemetría ni heartbeat desde hace ${minutosInactivo} min (> 2 min).`,
-      });
-      if (creada) alertasCreadas++;
+      const minutosInactivo = Math.floor(inactividadMs / 60000);
+      const mensajeCritico = `${PREFIJO_ALERTA_PERDIDA_COM}: ${nombreBase}${sectorTxt} (${minutosInactivo} min sin reportar).`.slice(0, 255);
+      const detalleTelegram = `<b>${nombreBase}</b>${sectorTxt}\nSin telemetría ni heartbeat desde hace ${minutosInactivo} min (> 2 min).`;
+
+      const alertaCriticaExistente = alertasComAbiertas.find((a) =>
+        a.alert_ti?.includes(PREFIJO_ALERTA_PERDIDA_COM),
+      );
+      const alertasReconectando = alertasComAbiertas.filter((a) =>
+        a.alert_ti?.includes(PREFIJO_ALERTA_RECONECTANDO),
+      );
+
+      if (alertaCriticaExistente) {
+        // Si hubiera alertas previas de Reconectando abiertas, resolverlas para mantener 0 duplicados
+        if (alertasReconectando.length > 0) {
+          await prisma.tt_alert.updateMany({
+            where: { alert_id: { in: alertasReconectando.map((a) => a.alert_id) } },
+            data: { alert_ea: 'resuelta' },
+          });
+        }
+      } else if (alertasReconectando.length > 0) {
+        // Escalar la alerta amarilla de Reconectando existente a crítica roja en su mismo registro
+        const [principal, ...duplicadas] = alertasReconectando;
+        await prisma.tt_alert.update({
+          where: { alert_id: principal.alert_id },
+          data: {
+            tipal_id: tipalCriticaCache,
+            alert_ti: mensajeCritico,
+            alert_fd: ahora,
+            alert_ea: 'activa',
+          },
+        });
+        if (duplicadas.length > 0) {
+          await prisma.tt_alert.updateMany({
+            where: { alert_id: { in: duplicadas.map((a) => a.alert_id) } },
+            data: { alert_ea: 'resuelta' },
+          });
+        }
+        alertasCreadas++;
+        console.warn(`[WATCHDOG-IOT][ESCALADA] Alerta #${principal.alert_id} escalada a Crítica -> ${mensajeCritico}`);
+        notificarCriticos(PREFIJO_ALERTA_PERDIDA_COM, detalleTelegram);
+      } else {
+        const creada = await crearAlertaDesconexionDedup({
+          dispoId: dispo.dispo_id,
+          tipalId: tipalCriticaCache,
+          prefijo: PREFIJO_ALERTA_PERDIDA_COM,
+          mensaje: mensajeCritico,
+          fecha: ahora,
+          detalleTelegram,
+        });
+        if (creada) alertasCreadas++;
+      }
 
       await marcarEstadoConexionDispo(dispo.dispo_id, dispo.dispo_et, 'Desconectado', 'offline', ahora);
     }
 
     if (alertasCreadas > 0) {
-      console.warn(`[WATCHDOG-IOT] ${alertasCreadas} alerta(s) de pérdida de comunicación creada(s).`);
+      console.warn(`[WATCHDOG-IOT] ${alertasCreadas} evento(s) de alerta de comunicación procesado(s).`);
     }
   } catch (error) {
-    console.error('Error en el watchdog de sensores inactivos (> 2 min):', error);
+    console.error('Error en el watchdog escalonado de sensores inactivos (1m/2m):', error);
   } finally {
     watchdogEnEjecucion = false;
   }
@@ -592,7 +670,7 @@ export const startCronJobs = () => {
   setInterval(runMotorAlertas, 60 * 1000);
   setInterval(() => {
     verificarSensoresInactivos().catch(() => {});
-  }, 60 * 1000); // Watchdog pérdida de comunicación (> 2 min) cada 60s
+  }, 15 * 1000); // Watchdog escalonado (1 min Reconectando / 2 min Desconectado) cada 15s
   setInterval(() => {
     RiegoService.sincronizarValvulasVencidas().catch(() => {});
   }, 10 * 1000); // Sincronizar válvulas vencidas cada 10s
@@ -602,7 +680,7 @@ export const startCronJobs = () => {
 
   console.log("Motor cron de mantenimientos inicializado.");
   console.log("Motor de evaluación de alertas hídricas/térmicas inicializado (cada 60s).");
-  console.log("Watchdog de pérdida de comunicación IoT inicializado (umbral 2 min, cada 60s).");
+  console.log("Watchdog de pérdida de comunicación IoT inicializado (1 min Reconectando / 2 min Desconectado, cada 15s).");
   console.log("Motor de sincronización de válvulas y programas de riego inicializado (cada 10s/30s).");
 };
 
